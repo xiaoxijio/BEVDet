@@ -23,13 +23,141 @@
 不依赖自定义 CUDA 算子；与原始实现数值差异仅为 fp32 累加顺序（相对 ~5e-5）。
 """
 import torch
+import torch.nn as nn
+import torch.nn.functional as F
+from mmcv.runner import force_fp32
+from torch.cuda.amp.autocast_mode import autocast
+from torch.utils.checkpoint import checkpoint
 
 from ..builder import NECKS
 from .view_transformer import LSSViewTransformer
 
 
+class _DepthResidualBlock(nn.Module):
+    """depth_net 前接的轻量 3x3 Conv(C->C) 残差块（r4 配置使用）。
+
+    结构：out = x + Conv3x3(ReLU(x))，其中 3x3 Conv 零初始化。
+    初始时残差输出为 0，整个网络 forward 与 r1 完全一致；训练过程中学习
+    空间上下文残差。全部为标准算子（Conv/ReLU/Add）。
+    """
+
+    def __init__(self, channels):
+        super(_DepthResidualBlock, self).__init__()
+        self.act = nn.ReLU(inplace=False)
+        self.conv = nn.Conv2d(
+            channels, channels, kernel_size=3, padding=1, bias=True)
+        # 零初始化残差分支，保证初始为恒等映射
+        nn.init.zeros_(self.conv.weight)
+        nn.init.zeros_(self.conv.bias)
+
+    def init_weights(self):
+        nn.init.zeros_(self.conv.weight)
+        nn.init.zeros_(self.conv.bias)
+
+    def forward(self, x):
+        return x + self.conv(self.act(x))
+
+
 @NECKS.register_module()
 class LSSViewTransformerOnnx(LSSViewTransformer):
+
+    def __init__(self, depth_pre_residual=False, **kwargs):
+        """
+        参数：
+            depth_pre_residual (bool): 是否在 1x1 depth_net 之前加一个
+                3x3 Conv(in_channels->in_channels) 残差块（r4 使用）。
+                默认 False，与 r1 完全一致。
+            **kwargs: 透传给父类 LSSViewTransformer 的参数。
+        """
+        super(LSSViewTransformerOnnx, self).__init__(**kwargs)
+        self.depth_pre_residual = depth_pre_residual
+        if depth_pre_residual:
+            self.depth_pre = _DepthResidualBlock(self.in_channels)
+        else:
+            self.depth_pre = None
+
+    def forward(self, input, depth_from_lidar=None):
+        """depth_pre_residual=False 时完全走父类实现。"""
+        if self.depth_pre is None:
+            return super(LSSViewTransformerOnnx, self).forward(
+                input, depth_from_lidar)
+        assert not self.with_depth_from_lidar, \
+            'depth_pre_residual 暂不支持 with_depth_from_lidar=True'
+        x = input[0]
+        B, N, C, H, W = x.shape
+        x = x.view(B * N, C, H, W)
+        # 先过 3x3 残差块（初始恒等），再过原来的 1x1 depth_net
+        x = self.depth_pre(x)
+        if self.with_cp:
+            x = checkpoint(self.depth_net, x)
+        else:
+            x = self.depth_net(x)
+        depth_digit = x[:, :self.D, ...]
+        tran_feat = x[:, self.D:self.D + self.out_channels, ...]
+        depth = depth_digit.softmax(dim=1)
+        return self.view_transform(input, depth, tran_feat)
+
+    def get_downsampled_gt_depth(self, gt_depths):
+        """把每像素的 LiDAR 深度下采样到特征图分辨率并编码为 one-hot 深度 bin。
+
+        输入：
+            gt_depths: [B, N, H, W]（原图分辨率，0 表示该像素无有效深度）
+        输出：
+            [B*N*(H/downsample)*(W/downsample), D] one-hot 目标
+        """
+        B, N, H, W = gt_depths.shape
+        gt_depths = gt_depths.view(B * N, H // self.downsample,
+                                   self.downsample, W // self.downsample,
+                                   self.downsample, 1)
+        gt_depths = gt_depths.permute(0, 1, 3, 5, 2, 4).contiguous()
+        gt_depths = gt_depths.view(-1, self.downsample * self.downsample)
+        gt_depths_tmp = torch.where(gt_depths == 0.0,
+                                    1e5 * torch.ones_like(gt_depths),
+                                    gt_depths)
+        gt_depths = torch.min(gt_depths_tmp, dim=-1).values
+        gt_depths = gt_depths.view(B * N, H // self.downsample,
+                                   W // self.downsample)
+        if not self.sid:
+            gt_depths = (gt_depths - (self.grid_config['depth'][0] -
+                                      self.grid_config['depth'][2])) / \
+                        self.grid_config['depth'][2]
+        else:
+            gt_depths = torch.log(gt_depths) - torch.log(
+                torch.tensor(self.grid_config['depth'][0]).float())
+            gt_depths = gt_depths * (self.D - 1) / torch.log(
+                torch.tensor(self.grid_config['depth'][1] - 1.).float() /
+                self.grid_config['depth'][0])
+            gt_depths = gt_depths + 1.
+        gt_depths = torch.where((gt_depths < self.D + 1) & (gt_depths >= 0.0),
+                                gt_depths, torch.zeros_like(gt_depths))
+        gt_depths = F.one_hot(
+            gt_depths.long(), num_classes=self.D + 1).view(-1, self.D + 1)[:,
+                                                                           1:]
+        return gt_depths.float()
+
+    @force_fp32()
+    def get_depth_loss(self, depth_labels, depth_preds):
+        """LiDAR 深度监督 BCE loss（训练专用，不影响推理/导出图）。
+
+        参数：
+            depth_labels (Tensor): [B, N, H_img, W_img] LiDAR 投影深度图。
+            depth_preds (Tensor): [B*N, D, H_feat, W_feat] 深度概率分布。
+        返回：
+            Tensor: 标量 loss（权重由检测器的 depth_loss_weight 控制）。
+        """
+        depth_labels = self.get_downsampled_gt_depth(depth_labels)
+        depth_preds = depth_preds.permute(0, 2, 3,
+                                          1).contiguous().view(-1, self.D)
+        fg_mask = torch.max(depth_labels, dim=1).values > 0.0
+        depth_labels = depth_labels[fg_mask]
+        depth_preds = depth_preds[fg_mask]
+        with autocast(enabled=False):
+            depth_loss = F.binary_cross_entropy(
+                depth_preds,
+                depth_labels,
+                reduction='none',
+            ).sum() / max(1.0, fg_mask.sum())
+        return depth_loss
 
     def pool_by_ranks(self, depth, feat, ranks_depth, ranks_feat, ranks_bev,
                       interval_starts, interval_lengths):

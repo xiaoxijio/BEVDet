@@ -2,6 +2,8 @@
 from mmdet.models.necks.fpn import FPN
 from .dla_neck import DLANeck
 from .fpn import CustomFPN
+from .bifpn_neck import BiFPNNeck
+from .task_adapter import TaskResidualAdapter
 from .imvoxel_neck import OutdoorImVoxelNeck
 from .lss_fpn import FPN_LSS
 from .pointnet2_fp_neck import PointNetFPNeck
@@ -13,5 +15,6 @@ from .view_transformer_onnx import LSSViewTransformerOnnx
 __all__ = [
     'FPN', 'SECONDFPN', 'OutdoorImVoxelNeck', 'PointNetFPNeck', 'DLANeck',
     'LSSViewTransformer', 'CustomFPN', 'FPN_LSS', 'LSSViewTransformerBEVDepth',
-    'LSSViewTransformerBEVStereo', 'LSSViewTransformerOnnx'
+    'LSSViewTransformerBEVStereo', 'LSSViewTransformerOnnx', 'BiFPNNeck',
+    'TaskResidualAdapter'
 ]

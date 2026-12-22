@@ -73,6 +73,7 @@ class CustomFPN(BaseModule):
                  norm_cfg=None,
                  act_cfg=None,
                  upsample_cfg=dict(mode='nearest'),
+                 use_lateral_res_conv=False,
                  init_cfg=dict(
                      type='Xavier', layer='Conv2d', distribution='uniform')):
         super(CustomFPN, self).__init__(init_cfg)
@@ -106,6 +107,10 @@ class CustomFPN(BaseModule):
 
         self.lateral_convs = nn.ModuleList()
         self.fpn_convs = nn.ModuleList()
+        # 可选：在每个 lateral 1x1 卷积后加一个零初始化的 3x3 Conv 残差块，
+        # 初始 forward 与原始 CustomFPN 完全等价（r5 配置使用）
+        self.use_lateral_res_conv = use_lateral_res_conv
+        self.lateral_res_convs = nn.ModuleList()
 
         for i in range(self.start_level, self.backbone_end_level):
             l_conv = ConvModule(
@@ -118,6 +123,17 @@ class CustomFPN(BaseModule):
                 inplace=False)
 
             self.lateral_convs.append(l_conv)
+            if use_lateral_res_conv:
+                res_conv = nn.Conv2d(
+                    out_channels,
+                    out_channels,
+                    3,
+                    padding=1,
+                    bias=True)
+                # 零初始化：残差分支初始输出为 0
+                nn.init.zeros_(res_conv.weight)
+                nn.init.zeros_(res_conv.bias)
+                self.lateral_res_convs.append(res_conv)
             if i in self.out_ids:
                 fpn_conv = ConvModule(
                     out_channels,
@@ -150,6 +166,14 @@ class CustomFPN(BaseModule):
                     inplace=False)
                 self.fpn_convs.append(extra_fpn_conv)
 
+    def init_weights(self):
+        """初始化后把新增的 lateral 3x3 残差卷积重新置零。"""
+        super(CustomFPN, self).init_weights()
+        if self.use_lateral_res_conv:
+            for conv in self.lateral_res_convs:
+                nn.init.zeros_(conv.weight)
+                nn.init.zeros_(conv.bias)
+
     @auto_fp16()
     def forward(self, inputs):
         """Forward function."""
@@ -160,6 +184,13 @@ class CustomFPN(BaseModule):
             lateral_conv(inputs[i + self.start_level])
             for i, lateral_conv in enumerate(self.lateral_convs)
         ]
+        if self.use_lateral_res_conv:
+            # lateral 后接 3x3 Conv 残差（零初始化，初始等价于不加）
+            laterals = [
+                lat + res_conv(F.relu(lat))
+                for lat, res_conv in zip(laterals,
+                                         self.lateral_res_convs)
+            ]
 
         # build top-down path
         used_backbone_levels = len(laterals)
