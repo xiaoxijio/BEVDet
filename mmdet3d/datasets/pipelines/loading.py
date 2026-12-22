@@ -16,6 +16,10 @@ from ..builder import PIPELINES
 
 @PIPELINES.register_module()
 class LoadOccGTFromFile(object):
+    def __init__(self, crop_size=None):
+        # 可选的占用 GT 中心裁剪尺寸（例如 200x200 -> 128x128）
+        self.crop_size = crop_size
+
     def __call__(self, results):
         occ_gt_path = results['occ_gt_path']
         occ_gt_path = os.path.join(occ_gt_path, "labels.npz")
@@ -24,6 +28,19 @@ class LoadOccGTFromFile(object):
         semantics = occ_labels['semantics']
         mask_lidar = occ_labels['mask_lidar']
         mask_camera = occ_labels['mask_camera']
+
+        if self.crop_size is not None:
+            h, w = semantics.shape[:2]
+            cs = self.crop_size
+            if h != cs or w != cs:
+                if h < cs or w < cs:
+                    raise ValueError(
+                        f'crop_size {cs} larger than GT shape {(h, w)}')
+                top = (h - cs) // 2
+                left = (w - cs) // 2
+                semantics = semantics[top:top + cs, left:left + cs]
+                mask_lidar = mask_lidar[top:top + cs, left:left + cs]
+                mask_camera = mask_camera[top:top + cs, left:left + cs]
 
         results['voxel_semantics'] = semantics
         results['mask_lidar'] = mask_lidar

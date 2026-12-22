@@ -20,23 +20,37 @@ class FPN_LSS(nn.Module):
                  norm_cfg=dict(type='BN'),
                  extra_upsample=2,
                  lateral=None,
-                 use_input_conv=False):
+                 use_input_conv=False,
+                 channels_factor=None,
+                 align_corners=True):
         super().__init__()
         self.input_feature_index = input_feature_index
         self.extra_upsample = extra_upsample is not None
         self.up = nn.Upsample(
-            scale_factor=scale_factor, mode='bilinear', align_corners=True)
+            scale_factor=scale_factor,
+            mode='bilinear',
+            align_corners=align_corners)
         # assert norm_cfg['type'] in ['BN', 'SyncBN']
-        channels_factor = 2 if self.extra_upsample else 1
+        if channels_factor is None:
+            channels_factor = 2 if self.extra_upsample else 1
+
+        # norm_cfg=None 时构建无 BN（对应 ONNX 折叠后）版本：Conv2d 带 bias=True，
+        # 并用 Identity 占位保持 Sequential 的下标不变（例如 up2.4），
+        # 以便与 ONNX 的 initializer 命名一致。
+        def _norm(channels):
+            if norm_cfg is not None:
+                return build_norm_layer(norm_cfg, channels, postfix=0)[1]
+            return nn.Identity()
+
+        conv_bias = norm_cfg is None
         self.input_conv = nn.Sequential(
             nn.Conv2d(
                 in_channels,
                 out_channels * channels_factor,
                 kernel_size=1,
                 padding=0,
-                bias=False),
-            build_norm_layer(
-                norm_cfg, out_channels * channels_factor, postfix=0)[1],
+                bias=conv_bias),
+            _norm(out_channels * channels_factor),
             nn.ReLU(inplace=True),
         ) if use_input_conv else None
         if use_input_conv:
@@ -47,18 +61,16 @@ class FPN_LSS(nn.Module):
                 out_channels * channels_factor,
                 kernel_size=3,
                 padding=1,
-                bias=False),
-            build_norm_layer(
-                norm_cfg, out_channels * channels_factor, postfix=0)[1],
+                bias=conv_bias),
+            _norm(out_channels * channels_factor),
             nn.ReLU(inplace=True),
             nn.Conv2d(
                 out_channels * channels_factor,
                 out_channels * channels_factor,
                 kernel_size=3,
                 padding=1,
-                bias=False),
-            build_norm_layer(
-                norm_cfg, out_channels * channels_factor, postfix=0)[1],
+                bias=conv_bias),
+            _norm(out_channels * channels_factor),
             nn.ReLU(inplace=True),
         )
         if self.extra_upsample:
@@ -66,14 +78,14 @@ class FPN_LSS(nn.Module):
                 nn.Upsample(
                     scale_factor=extra_upsample,
                     mode='bilinear',
-                    align_corners=True),
+                    align_corners=align_corners),
                 nn.Conv2d(
                     out_channels * channels_factor,
                     out_channels,
                     kernel_size=3,
                     padding=1,
-                    bias=False),
-                build_norm_layer(norm_cfg, out_channels, postfix=0)[1],
+                    bias=conv_bias),
+                _norm(out_channels),
                 nn.ReLU(inplace=True),
                 nn.Conv2d(
                     out_channels, out_channels, kernel_size=1, padding=0),
@@ -82,8 +94,9 @@ class FPN_LSS(nn.Module):
         if self.lateral:
             self.lateral_conv = nn.Sequential(
                 nn.Conv2d(
-                    lateral, lateral, kernel_size=1, padding=0, bias=False),
-                build_norm_layer(norm_cfg, lateral, postfix=0)[1],
+                    lateral, lateral, kernel_size=1, padding=0,
+                    bias=conv_bias),
+                _norm(lateral),
                 nn.ReLU(inplace=True),
             )
 
