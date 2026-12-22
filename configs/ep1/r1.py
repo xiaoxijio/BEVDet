@@ -3,8 +3,9 @@
 
 r1 = ONNX 对齐版：view transformer 使用 ``LSSViewTransformerOnnx``，voxel
 pooling 用标准算子实现（与两个优化 ONNX 的计算方式一致，不依赖自定义 CUDA
-算子，对编译/导出最友好）。同目录的 r2.py 是官方 BEVPoolv2（CUDA 算子）训练
-变体，二者权重结构完全相同、可共用同一份初始化权重。
+算子，对编译/导出最友好）。内部已做等价优化：先按 ranks 选出有效点的
+depth/feat 再相乘，并在转置后的 (C, N_kept) 布局上沿最后一维 cumsum。
+
 
 把两个优化后的 ONNX 模型合并为一个网络：
   * bevdet-efficientnetHz-cbgs-relu6.onnx  （检测头 + 检测几何/数据设置）
@@ -264,7 +265,7 @@ test_data_config = dict(
     ann_file=data_root + 'bevdetv3-nuscenes_infos_val.pkl')
 
 data = dict(
-    samples_per_gpu=8,
+    samples_per_gpu=16,
     workers_per_gpu=4,
     train=dict(
         type='CBGSDataset',

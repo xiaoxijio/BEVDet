@@ -1,4 +1,4 @@
-# ep1：BEVDet(det) + FlashOCC(occ) 单帧联合模型（r1.py / r2.py）
+# ep1：BEVDet(det) + FlashOCC(occ) 单帧联合模型（r1.py）
 
 本目录把两个优化后的 ONNX 合并成一个训练配置：
 
@@ -8,40 +8,48 @@
 目标模型单输入（`img [B*6, 3, 256, 704]`）同时输出 6 个检测图和 1 个 18 类占用预测，
 共享 **EfficientNetB0HZ backbone + CustomFPN + LSS view transformer + BEV encoder**。
 
-目录内两个配置文件：
+目录内训练配置为 `r1.py`：
 
 | 文件 | view transformer | voxel pooling 实现 | 用途 |
 | --- | --- | --- | --- |
-| `r1.py` | `LSSViewTransformerOnnx` | PyTorch 标准算子（与 ONNX 一致：Gather→CumSum→GatherND/Slice/Sub→ScatterND） | 与 ONNX/部署对齐、对编译友好，默认/导出用这个结构 |
-| `r2.py` | `LSSViewTransformer`（官方） | 官方 BEVPoolv2 CUDA 算子（`bev_pool_v2_ext`） | 训练更快、更省显存的变体，用于训练加速对比 |
+| `r1.py` | `LSSViewTransformerOnnx` | PyTorch 标准算子（与 ONNX 一致：Gather→Mul→CumSum→Gather→Sub/Concat→ScatterND） | 与 ONNX/部署对齐、对编译友好，训练与导出共用同一个结构 |
 
-## 0. r1.py / r2.py 区别与 BEVPoolv2 变体
+## 0. r1.py 的 voxel pooling 说明（BEVPoolv2 标准算子版）
 
-`r2.py` 继承 `r1.py`（`_base_ = ['./r1.py']`），只覆盖
-`model.img_view_transformer.type = 'LSSViewTransformer'`，其余全部相同。
-
-- **BEVPoolv2（r2）**：官方 BEVDet 自带的 pooling 实现。先由
+- **官方 BEVPoolv2 实现**：官方 BEVDet 代码里的 `LSSViewTransformer` 会调用
+  `mmdet3d/ops/bev_pool_v2` 的 CUDA 自定义算子 `QuickCumsumCuda`：先由
   `voxel_pooling_prepare_v2` 算出每个深度点在排序数组里的索引
   `ranks_depth / ranks_feat / ranks_bev / interval_starts / interval_lengths`，
-  然后 CUDA kernel（`mmdet3d/ops/bev_pool_v2` 的 `QuickCumsumCuda`）按索引直接
-  gather `depth` 和 `feat` 并累加到 BEV 网格，**不显式生成
-  `[B, N, C, D, H, W]` 的视锥体大张量**，因此显存更省、训练更快；但它是自定义
-  CUDA 算子，不能直接导出/编译到 NPU。
-- **r1 的标准算子版**：与两个优化 ONNX 的处理方式一致，把 `depth * feat` 的
-  volume 拉平后用标准 `index_select → cumsum → index_select → 差分 →
-  index_copy(ScatterND)` 完成 pooling，不依赖自定义 CUDA 算子，PyTorch 图与
-  导出 ONNX 图一致，适合最后编译部署；代价是会显式构造 volume 张量，训练速度
-  略慢于 CUDA kernel。
-- **权重完全通用**：两个配置里 view transformer 只有 `depth_net.*` 参数（shape
-  相同），所以 `r1` 和 `r2` 的 state_dict key 完全一致，可以共用同一份 ONNX
-  初始化权重 `ckpts/ep1_onnx_init.pth`，也可以拿 r2 训练出来的 checkpoint 在
-  r1 结构下验证/导出。
-- **注意**：r2 训练时保持 `accelerate=False`（默认）——训练中图像增广和 BEV
-  翻转增广会逐样本改变投影几何，不能缓存第一批的 ranks；`accelerate=True`
-  只适合固定外参、无增广的推理场景。r2 需要 bevdet 环境已编译好
-  `mmdet3d.ops.bev_pool_v2` CUDA 扩展。
-- 实测（单卡 batch 8）：r1 峰值显存 ~10.8GB、单步 ~0.61–0.67s；r2 峰值显存
-  ~10.8GB、单步 ~0.36–0.50s（4×vGPU-32GB 服务器上的粗略对比）。
+  然后 kernel 按索引 gather `depth` 和 `feat` 并累加到 BEV 网格。该自定义
+  CUDA 算子无法直接导出/编译到 NPU，所以训练和导出都不使用它。
+- **r1 的标准算子版**：与两个优化 ONNX 的处理方式一致，用标准
+  `index_select（Gather）→ Mul → cumsum → index_select → 差分 →
+  index_copy(ScatterND)` 完成完全相同的 pooling 数学，不依赖自定义 CUDA 算子，
+  PyTorch 图与导出 ONNX 图一致，适合编译部署与直接导出。实现上做了等价优化：
+  1) 先用 `voxel_pooling_prepare_v2` 给出的 `ranks_depth/ranks_feat` 只选出
+     有效点的 depth 和 feat 再相乘，不再构造完整的 `[B,N,C,D,H,W]` volume；
+  2) 把加权特征转置成 `(C, N_kept)` 后沿最后一维做 `cumsum(dim=1)`（GPU 上比
+     `cumsum(dim=0)` 快约 6 倍），其余差分、ScatterND 写回完全相同。
+  结果与原始标准算子实现仅差 fp32 累加顺序（相对 ~5e-5），与官方 CUDA
+  BEVPoolv2 的数值误差也在同一量级（输出/梯度相对 ~3e-5~5e-5）。
+- **关于外参/增广与 accelerate**：r1 使用 `accelerate=False`（默认），每帧都用
+  当前的 `sensor2ego / ego2global / intrins / post_rots / post_trans / bda`
+  动态重算投影坐标和 ranks，**支持不固定外参（相机内参、外参、图像增广、
+  BEV 增广逐帧变化）**；只有 `accelerate=True` 才会缓存第一批的 ranks，那只
+  适用于固定几何/无增广。
+- **实测结论**：r1 优化前慢在 `cumsum(dim=0)`（B=8 时 pooling 前向+反向
+  ~400ms），优化后降到 ~64ms。4 卡 DDP 实测（含 EMA 与 grad clip 稳态
+  timing，4×vGPU-32GB）：
+
+  | 配置 | 单卡 batch | 单步耗时 | 总吞吐 | torch 峰值显存 | 备注 |
+  | --- | --- | --- | --- | --- | --- |
+  | r1（优化前） | 8 | 1.055s | 30.3 samples/s | 11.1GB | 原实现 cumsum(dim=0) 很慢 |
+  | r1（优化前） | 16 | 2.115s | 30.3 samples/s | 21.8GB | 增大 batch 无收益 |
+  | r1（优化后） | 8 | 0.799s | 40.1 samples/s | 11.3GB | pooling fwd+bwd 400→64ms |
+  | **r1（优化后）** | **16** | **1.426s** | **44.9 samples/s** | **22.0GB** | **当前默认配置** |
+
+  一个 epoch ≈ 1931 iters，约 46 分钟/epoch（20 epochs ≈ 15.3h）；实际训练
+  稳态单步约 1.2s（约 52 samples/s）。
 
 ## 1. 两个 ONNX 的实际差异（重要）
 
@@ -84,10 +92,11 @@ ONNX 导出时 BN 已折叠进前一层 Conv 的 `W' = W·γ/√(var+ε)`、`b' 
 3. `LSSViewTransformerOnnx`（新增 `mmdet3d/models/necks/view_transformer_onnx.py`）
    - 继承 `LSSViewTransformer`，`depth_net` 为 1×1 Conv(256→44+64=108, bias=True)；
    - 重写 `voxel_pooling_v2`：用 PyTorch 标准算子复现 ONNX 的
-     `volume → Gather(kept/sorted) → CumSum(dim=0) → GatherND/Slice/Sub(组内求和) → ScatterND`
-     流程，不再依赖自定义 CUDA 算子 `bev_pool_v2`，训练图与导出图一致（r1.py）。
-   - 已在真实样本上与原 CUDA `bev_pool_v2` 对比：相对误差 ~2.6e-5。
-   - r2.py 则直接使用父类 `LSSViewTransformer` 的原生 CUDA BEVPoolv2 算子。
+     `Gather → Mul → CumSum → Gather → Sub/Concat(组内差分) → ScatterND`
+     流程，不再依赖自定义 CUDA 算子 `bev_pool_v2`，训练图与导出图一致（r1.py）；
+   - 优化：按 ranks 选有效点后转置为 `(C, N_kept)` 沿最后一维 `cumsum(dim=1)`，
+     与原始实现仅 fp32 舍入差异（输出/梯度相对 ~5e-5），与 CUDA `bev_pool_v2`
+     也在同一误差量级。
 4. `CustomResNetONNX`（新增 `mmdet3d/models/backbones/bev_encoder_resnet.py`）
    - BEV encoder backbone 的无 BN 版本（Conv3x3+bias → ReLU 的基本残差块），
      `num_channels=[128, 256, 512]`，输出 64×64 / 32×32 / 16×16 三个尺度。
@@ -125,10 +134,10 @@ ONNX 导出时 BN 已折叠进前一层 Conv 的 `W' = W·γ/√(var+ε)`、`b' 
   后续如需提升，可复用仓库里的 `PointToMultiViewDepth`，在现有 `depth_net` 的深度 softmax
   logits 上加训练专用 BCE（不改动推理/导出结构）。
 - **暂不加入时序**：当前为单帧模型，后续再做时序改进（不采用 BEVDet 源码自带时序训练）。
-- 超参：`samples_per_gpu=8`、`workers_per_gpu=4`、AdamW `lr=2e-4`、`weight_decay=1e-2`、
-  warmup 200、`step=[20]`、`max_epochs=20`、`MEGVIIEMAHook`。
-  实测单卡 batch 8 峰值显存约 10.8GB（32GB vGPU 可跑）；
-  4 卡总 batch 32，一个 epoch ≈ 3862 iters。
+- 超参：`samples_per_gpu=16`（4 卡总 batch 64，与官方 BEVDet CBGS
+  一致）、`workers_per_gpu=4`、AdamW `lr=2e-4`、`weight_decay=1e-2`、warmup 200、
+  `step=[20]`、`max_epochs=20`、`MEGVIIEMAHook`。batch 16 显存峰值约 22GB
+  （32GB vGPU 可跑）。
 
 ## 4. 使用步骤
 
@@ -144,11 +153,8 @@ python tools/build_onnx_init_ckpt.py configs/ep1/r1.py \
 # --bevdet-onnx /path/bevdet-efficientnetHz-cbgs-relu6.onnx \
 # --flashocc-onnx /path/flashocc_opt.onnx
 
-# 2) 训练（4 卡）
-# r1：ONNX 对齐的标准算子 pooling（与导出/编译一致）
+# 2) 训练（4 卡，标准算子 pooling，与导出/编译完全一致，samples_per_gpu=16）
 bash tools/dist_train.sh configs/ep1/r1.py 4 --work-dir work_dirs/ep1_r1
-# r2：官方 BEVPoolv2 CUDA 算子变体（训练更快）
-bash tools/dist_train.sh configs/ep1/r2.py 4 --work-dir work_dirs/ep1_r2
 # 配置里 load_from='ckpts/ep1_onnx_init.pth' 会自动加载
 ```
 
@@ -163,8 +169,9 @@ bash tools/dist_train.sh configs/ep1/r2.py 4 --work-dir work_dirs/ep1_r2
   BEV neck 3.8e-6，6 个检测输出（reg/height/dim/rot/vel/heatmap）maxdiff ≤ 3e-5。
 - 真实 nuScenes 样本 1 步训练 forward+backward 正常，所有参数均有有限梯度，
   `load_from` 初始化后 occ loss ≈0.15（说明 FlashOCC 主干+occ 头初始即对齐）。
-- r1 / r2 两个配置都能 strict 加载同一份 `ckpts/ep1_onnx_init.pth` 并正常
-  forward/backward；r1 与官方 CUDA BEVPoolv2 的 pooled 特征相对误差 ~2.6e-5。
+- r1 能 strict 加载 `ckpts/ep1_onnx_init.pth` 并正常 forward/backward；
+  与官方 CUDA BEVPoolv2 的 pooled 特征/梯度相对误差在 fp32 舍入量级
+  （~3e-5~5e-5）。
 
 ## 6. 未做（按约定等训练完成后再写）
 
