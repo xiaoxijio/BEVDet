@@ -1,13 +1,12 @@
 #!/usr/bin/env python
-"""Render val frames of ep1 r1 (BEVDet det + FlashOCC occ) into a single HTML.
+"""将 ep1 r1（BEVDet 检测 + FlashOCC 占用）的 val 帧渲染为单个 HTML。
 
-The page is a self-contained, offline replay viewer (dark theme): six camera
-views with projected 3D boxes (solid = prediction, white dashed = GT), a BEV
-detection panel (+/-25.6 m), occupancy prediction/GT top-down panels, a class
-legend, frame playback and a score-threshold slider.
+页面为自包含的离线回放查看器（深色主题）：6 路相机视图及其投影 3D 框
+（实线=预测，白色虚线=GT）、BEV 检测面板（r1 为 ±51.2 m）、占用预测/GT
+俯视图（±25.6 m）、类别图例、帧播放与显示阈值滑条。
 
-Everything (images, boxes, calibration, occupancy maps) is embedded into one
-HTML file; no server or internet connection is needed to open it.
+所有数据（图像、框、相机标定、占用图）都内嵌在同一个 HTML 文件中，
+无需服务器或网络即可打开。
 """
 import argparse
 import base64
@@ -46,24 +45,24 @@ OCC_CLASSES = ['others', 'barrier', 'bicycle', 'bus', 'car',
                'other_flat', 'sidewalk', 'terrain', 'manmade',
                'vegetation', 'free']
 OCC_COLORS = [
-    [70, 80, 98],     # 0 others
-    [112, 112, 170],  # 1 barrier
-    [120, 180, 255],  # 2 bicycle
-    [255, 238, 80],   # 3 bus
-    [60, 190, 255],   # 4 car
-    [255, 128, 64],   # 5 construction_vehicle
-    [255, 72, 200],   # 6 motorcycle
-    [255, 206, 92],   # 7 pedestrian
-    [255, 82, 82],    # 8 traffic_cone
-    [255, 150, 220],  # 9 trailer
-    [108, 128, 255],  # 10 truck
-    [150, 88, 196],   # 11 driveable_surface (purple like reference)
-    [128, 132, 140],  # 12 other_flat
-    [236, 122, 190],  # 13 sidewalk (pink)
-    [176, 96, 150],   # 14 terrain
-    [244, 244, 244],  # 15 manmade
-    [56, 198, 112],   # 16 vegetation
-    [0, 0, 0],        # 17 free (transparent / background)
+    [70, 80, 98],     # 0 其他
+    [112, 112, 170],  # 1 护栏
+    [120, 180, 255],  # 2 自行车
+    [255, 238, 80],   # 3 公交
+    [60, 190, 255],   # 4 汽车
+    [255, 128, 64],   # 5 工程车
+    [255, 72, 200],   # 6 摩托车
+    [255, 206, 92],   # 7 行人
+    [255, 82, 82],    # 8 锥桶
+    [255, 150, 220],  # 9 挂车
+    [108, 128, 255],  # 10 卡车
+    [150, 88, 196],   # 11 可行驶路面（紫色，同参考图）
+    [128, 132, 140],  # 12 其他平面
+    [236, 122, 190],  # 13 人行道（粉色）
+    [176, 96, 150],   # 14 地形
+    [244, 244, 244],  # 15 人造物
+    [56, 198, 112],   # 16 植被
+    [0, 0, 0],        # 17 free（透明/背景）
 ]
 
 BOX_EDGES = [(0, 1), (3, 2), (4, 5), (7, 6), (0, 3), (3, 7), (7, 4), (4, 0),
@@ -74,19 +73,19 @@ BEV_CORNER_IDX = [0, 3, 7, 4]
 def parse_args():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('config', nargs='?', default='configs/ep1/r1.py',
-                        help='config path (default: configs/ep1/r1.py)')
+                        help='配置路径（默认：configs/ep1/r1.py）')
     parser.add_argument('checkpoint', nargs='?', default='ckpt/r1.pth',
-                        help='checkpoint path (default: ckpt/r1.pth)')
+                        help='权重路径（默认：ckpt/r1.pth）')
     parser.add_argument('out_html', nargs='?', default=None,
-                        help='output html '
-                             '(default: val/<checkpoint name>/visualize_<name>.html, '
-                             'e.g. val/r1/visualize_r1.html)')
+                        help='输出 HTML 路径'
+                             '（默认：val/<checkpoint 文件名>/visualize_<name>.html，'
+                             '例如 val/r1/visualize_r1.html）')
     parser.add_argument('--scenes', nargs='*', default=None,
-                        help='scene names (e.g. scene-0095 scene-0103); '
-                             'default: scene-0095 and scene-0103 if present')
+                        help='场景名（例如 scene-0095 scene-0103）；'
+                             '默认若存在则使用 scene-0095 和 scene-0103')
     parser.add_argument('--threshold', type=float, default=0.30)
     parser.add_argument('--image-width', type=int, default=416,
-                        help='width of embedded camera JPEGs (16:9)')
+                        help='内嵌相机 JPEG 图像的宽度（16:9）')
     parser.add_argument('--jpeg-quality', type=int, default=58)
     parser.add_argument('--max-frames-per-scene', type=int, default=0)
     parser.add_argument('--gpu-id', type=int, default=0)
@@ -95,10 +94,10 @@ def parse_args():
 
 
 def occ_topdown(label, mask):
-    """Highest non-free voxel per (x, y) column inside camera-visible mask.
+    """相机可见 mask 内每个 (x, y) 列中最高的非 free 体素。
 
-    label, mask: uint8/bool arrays of shape (X, Y, Z) = (128, 128, 16).
-    Returns uint8 (X, Y); 17 means no non-free visible voxel.
+    label/mask: uint8/bool 数组，形状 (X, Y, Z) = (128, 128, 16)。
+    返回 uint8 (X, Y)；17 表示该列没有可见的非 free 体素。
     """
     valid = mask & (label != 17)
     any_valid = valid.any(axis=2)
@@ -286,7 +285,7 @@ footer .hash{font-family:ui-monospace,Consolas,monospace;color:#5f7594}
       </div>
     </section>
     <section class="panel bev-panel">
-      <div class="panel-title">鸟瞰检测 <span>±25.6 m</span></div>
+      <div class="panel-title">鸟瞰检测 <span>±%%BEV_RANGE%% m</span></div>
       <div class="bev-front">前 ▲</div>
       <div class="bev-back">后</div>
       <canvas id="bev"></canvas>
@@ -385,7 +384,7 @@ function setupStaticUI(){
 }
 
 function projectCam(p, cam){
-  // p_ego -> camera coords: R^T * (p - t)
+  // p_ego -> 相机坐标：R^T * (p - t)
   const R = cam.R, t = cam.t;
   const dx = p[0] - t[0], dy = p[1] - t[1], dz = p[2] - t[2];
   const xc = R[0][0]*dx + R[1][0]*dy + R[2][0]*dz;
@@ -418,7 +417,7 @@ function drawWireBox(ctx, corners, cam, W, H, color, dashed, lw){
     }
     const pa = camToPixel(a, cam, scale);
     const pb = camToPixel(b, cam, scale);
-    // skip far out-of-frame lines to reduce clutter? keep full edges clipped by canvas
+    // 画面外的线段直接交给 canvas 裁剪，减少杂乱
     ctx.beginPath();
     ctx.moveTo(pa[0], pa[1]);
     ctx.lineTo(pb[0], pb[1]);
@@ -494,34 +493,36 @@ function drawBev(){
   const R = META.range;
   const ppm = (plot/2) / R;
   const toXY = (x, y) => [cx - y*ppm, cy - x*ppm];
-  // plot box
+  // 绘图区域边框
   ctx.fillStyle = '#0b1526';
   ctx.fillRect(cx - R*ppm, cy - R*ppm, 2*R*ppm, 2*R*ppm);
   ctx.strokeStyle = '#233553';
   ctx.lineWidth = 1;
   ctx.strokeRect(cx - R*ppm + .5, cy - R*ppm + .5, 2*R*ppm, 2*R*ppm);
-  // grid every 10 m
+  // 每 10 m 画一条网格线
   ctx.save();
   ctx.strokeStyle = '#1a2a42';
   ctx.fillStyle = '#7f95b4';
   ctx.font = '11px ui-monospace,Consolas,monospace';
   ctx.textAlign = 'right';
   ctx.textBaseline = 'middle';
-  for (let v = -20; v <= 20; v += 10){
+  const GRID = META.grid || 10;
+  const lim = Math.floor(R / GRID) * GRID;
+  for (let v = -lim; v <= lim; v += GRID){
     const px = cx - v*ppm;
     const py = cy - v*ppm;
     ctx.beginPath(); ctx.moveTo(px, cy - R*ppm); ctx.lineTo(px, cy + R*ppm); ctx.stroke();
     ctx.beginPath(); ctx.moveTo(cx - R*ppm, py); ctx.lineTo(cx + R*ppm, py); ctx.stroke();
-    // vertical axis (x forward) labels on the left
+    // 竖直轴（x 向前）的刻度标签放在左侧
     ctx.fillText(v === 0 ? '0' : (v + ' m'), cx - R*ppm - 6, py);
   }
   ctx.restore();
-  // clip all BEV boxes to the plot area (GT boxes may lie outside +/-25.6 m)
+  // 将所有 BEV 框裁剪在绘图区域内（GT 框可能超出绘图范围）
   ctx.save();
   ctx.beginPath();
   ctx.rect(cx - R*ppm, cy - R*ppm, 2*R*ppm, 2*R*ppm);
   ctx.clip();
-  // GT boxes (white dashed)
+  // GT 框（白色虚线）
   ctx.save();
   ctx.setLineDash([5, 4]);
   ctx.strokeStyle = 'rgba(255,255,255,.92)';
@@ -533,7 +534,7 @@ function drawBev(){
     ctx.closePath(); ctx.stroke();
   }
   ctx.restore();
-  // prediction boxes
+  // 预测框
   for (const p of frame.preds){
     if (p.s < threshold) continue;
     const poly = BEV_IDX.map(i => toXY(p.c[i][0], p.c[i][1]));
@@ -545,7 +546,7 @@ function drawBev(){
     ctx.beginPath();
     poly.forEach((q, i) => i ? ctx.lineTo(q[0], q[1]) : ctx.moveTo(q[0], q[1]));
     ctx.closePath(); ctx.fill(); ctx.stroke();
-    // heading tick: bottom face centroid -> front edge midpoint
+    // 朝向短线：底面中心 -> 前边中点
     const c4 = p.c[4], c7 = p.c[7];
     const fmid = toXY((c4[0]+c7[0])/2, (c4[1]+c7[1])/2);
     const b0 = p.c[0], b3 = p.c[3], b7 = p.c[7], b4 = p.c[4];
@@ -553,7 +554,7 @@ function drawBev(){
     ctx.beginPath(); ctx.moveTo(cen[0], cen[1]); ctx.lineTo(fmid[0], fmid[1]); ctx.stroke();
     ctx.restore();
   }
-  // ego triangle
+  // 自车三角形
   const ego = 8.5;
   ctx.save();
   ctx.fillStyle = '#2dd4bf';
@@ -565,7 +566,7 @@ function drawBev(){
   ctx.lineTo(cx + ego*0.85, cy + ego*0.85);
   ctx.closePath(); ctx.fill(); ctx.stroke();
   ctx.restore();
-  ctx.restore();  // end plot clip
+  ctx.restore();  // 结束绘图区域裁剪
 }
 
 let lastFrameShown = -1;
@@ -581,7 +582,7 @@ function render(force){
     drawOccMap(document.getElementById('occ-gt'), frame.occ_gt);
     lastFrameShown = cur;
   }
-  // camera overlays (redraw on threshold/gt changes)
+  // 相机叠加层（显示阈值 / GT 开关变化时重绘）
   const firstCam = document.getElementById('cam-cv-0');
   const dispW = firstCam.clientWidth || 448;
   const dispH = firstCam.clientHeight || 252;
@@ -748,7 +749,7 @@ def main():
     vis_w = int(args.image_width)
     vis_h = int(round(vis_w * 9.0 / 16.0))
 
-    # warm up the model once so per-frame timing is steady-state
+    # 先预热模型一次，使逐帧计时进入稳态
     warm_idx = scene_to_indices[scenes[0]][0]
     def forward_frame(idx):
         d = dataset[idx]
@@ -762,12 +763,12 @@ def main():
         outs = model.pts_bbox_head(feats)
         bboxes, scores, labels = model.pts_bbox_head.get_bboxes(
             outs, img_metas, rescale=True)[0]
-        occ_pred = model.occ_head(feats[0]).argmax(-1)[0].cpu().numpy().astype(np.uint8)
+        occ_pred = model.occ_head(model._occ_feat(feats)).argmax(-1)[0].cpu().numpy().astype(np.uint8)
         torch.cuda.synchronize() if device.type == 'cuda' else None
         ms = (time.perf_counter() - t0) * 1000.0
         return (bboxes, scores, labels, occ_pred, ms)
 
-    # warmup
+    # 预热
     forward_frame(warm_idx)
 
     out_scenes = []
@@ -788,14 +789,14 @@ def main():
             gt_t = np.asarray(ali[0], dtype=np.float32).copy()
             gt_l = np.asarray(ali[1], dtype=np.int64)
             if gt_t.size:
-                gt_t[:, 2] = gt_t[:, 2] - 0.5 * gt_t[:, 5]  # center -> bottom
+                gt_t[:, 2] = gt_t[:, 2] - 0.5 * gt_t[:, 5]  # 中心高度 z -> 底面高度 z
                 gt_boxes = LiDARInstance3DBoxes(
                     torch.from_numpy(gt_t), box_dim=9)
                 gcorners = gt_boxes.corners.cpu().numpy().astype(np.float64)
             else:
                 gcorners = np.zeros((0, 8, 3), np.float64)
 
-            # camera images + calibration
+            # 相机图像与标定
             imgs = []
             cams = []
             for cam_name in CAM_NAMES:
@@ -811,7 +812,7 @@ def main():
                     K=[[round(float(v), 3) for v in row] for row in cam['cam_intrinsic']],
                     w=int(orig_w), h=int(orig_h)))
 
-            # occupancy GT (center crop 128) and camera-visible top-down maps
+            # 占用 GT（中心裁剪 128）与相机可见区域的俯视类别图
             sem_gt, mask_cam = get_gt_occ(info, 128)
             occ_gt_td = occ_topdown(sem_gt, mask_cam)
             occ_pred_td = occ_topdown(occ_pred, mask_cam)
@@ -840,11 +841,13 @@ def main():
         total_frames += len(frames)
         out_scenes.append(OrderedDict(name=sc_name, frames=frames))
 
+    grid_cfg = cfg.model.img_view_transformer.grid_config
+    bev_range = max(abs(float(grid_cfg['x'][0])), abs(float(grid_cfg['x'][1])))
     meta = OrderedDict(
         classes=DET_CLASSES, classes_cn=DET_CN, det_colors=DET_COLORS,
         occ_classes=OCC_CLASSES, occ_colors=OCC_COLORS,
         cam_labels=CAM_LABELS,
-        range=25.6, grid=10.0, voxel=0.4,
+        range=bev_range, grid=10.0, voxel=0.4,
         threshold=args.threshold, fps=args.fps,
         build='r1-' + ckpt_sha,
         checkpoint=osp.abspath(args.checkpoint),
@@ -863,6 +866,7 @@ def main():
     html = html.replace('%%THRESHOLD_TXT%%', '%.2f' % args.threshold)
     html = html.replace('%%EDGES%%', json.dumps(BOX_EDGES))
     html = html.replace('%%BEV_IDX%%', json.dumps(BEV_CORNER_IDX))
+    html = html.replace('%%BEV_RANGE%%', ('%g' % bev_range))
     html = html.replace('%%DATA%%', data_json)
 
     out_path = args.out_html

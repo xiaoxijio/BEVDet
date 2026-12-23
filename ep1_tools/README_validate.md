@@ -46,16 +46,16 @@ val/r1/
 
 ```json
 {
-  "mAP": 0.2165,
-  "NDS": 0.3027,
-  "occ_mIoU": 30.92,
+  "mAP": 0.2853,
+  "NDS": 0.3839,
+  "occ_mIoU": 28.22,
   "detail": {
     "config": "...",
     "checkpoint": "...",
     "num_frames": 6019,
-    "infer_ms_per_frame": 40.44,
-    "occ": { "miou": 30.92, "per_class_iou": { ... } },
-    "bbox": { "pts_bbox_NuScenes/mAP": 0.2165, ... }
+    "infer_ms_per_frame": 41.26,
+    "occ": { "miou": 28.22, "per_class_iou": { ... } },
+    "bbox": { "pts_bbox_NuScenes/mAP": 0.2853, ... }
   }
 }
 ```
@@ -66,17 +66,17 @@ val/r1/
 
 ## 示例结果
 
-`ckpt/r1.pth`（epoch_1_ema，1 epoch）在 3090 上全量 val（6019 帧）：
+`ckpt/r1.pth`（新几何配置：检测 ±51.2m@0.8m / 59 depth bins，occ 中心裁剪±25.6m+上采样；训练未完成）在 3090 上全量 val（6019 帧）：
 
 ```text
 ================ RESULT ================
-mAP        : 0.2165
-NDS        : 0.3027
-occ mIoU   : 30.92
-frames     : 6019, 40.44 ms/frame (GPU forward)
+mAP        : 0.2853
+NDS        : 0.3839
+occ mIoU   : 28.22
+frames     : 6019, 41.26 ms/frame (GPU forward)
 bbox files : /home/fjm/tong/BEVDet/val/r1/bbox
 ========================================
-mATE 0.6922  mASE 0.2809  mAOE 0.8105  mAVE 0.9310  mAAE 0.3405
+mATE 0.7095  mASE 0.2765  mAOE 0.6011  mAVE 0.7902  mAAE 0.2104
 ```
 
 ## 环境说明

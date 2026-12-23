@@ -212,19 +212,19 @@ bash tools/dist_train.sh configs/ep1/r1.py 4 --work-dir work_dirs/ep1_r1
   `python ep1_tools/validate_ckpt.py configs/ep1/r1.py ckpt/r1.pth val/r1/`
   检测 mAP/NDS 与占用 mIoU 一次评估完成，结果全部写入 `val/r1/`
   （`val/r1/validate_r1.json`、`val/r1/validate_r1.log` 开头即 mAP/NDS/occ mIoU，`val/r1/bbox/pts_bbox/` 为 nuScenes 原始评估文件）。
-  全量 val 6019 帧（`ckpt/r1.pth`，epoch_1_ema）：mAP 0.2165 / NDS 0.3027，occ mIoU 30.92。
+  全量 val 6019 帧（当前 `ckpt/r1.pth`，新几何配置、训练未完成）：mAP 0.2853 / NDS 0.3839，occ mIoU 28.22。
 - **可视化**：`ep1_tools/visualize_ckpt.py`（说明：`ep1_tools/README_visualize.md`）。
   `python ep1_tools/visualize_ckpt.py configs/ep1/r1.py ckpt/r1.pth val/r1/visualize_r1.html`
   生成离线 HTML 回放页（6 相机 3D 框 + BEV 检测 + 占用预测/真值 + 阈值/播放控制）。
 - **导出 ONNX**：`ep1_tools/export_onnx.py`（说明：`ep1_tools/README_export.md`）。
   `python ep1_tools/export_onnx.py configs/ep1/r1.py ckpt/r1.pth onnx/r1.onnx`
   输入 `img [6,3,256,704]` + 3 个动态几何索引输入（`ranks_depth/ends/rank_starts`），
-  输出 6 个检测头 + `occ [1,288,128,128]`；静态 shape、187 个算子全部 LQ560ProV200 NPU Supported。
+  输出 6 个检测头 + `occ [1,288,128,128]`（occ 分支含中心 64×64 裁剪 + 双线性上采样 128×128）；静态 shape、190 个算子全部 LQ560ProV200 NPU Supported；默认 `N_CAP=200000 / V_CAP=16384`。
   `onnx/r1.onnx` 只放模型文件；校验记录写 `val/r1/export_r1.txt`；校准/帧数据由脚本直接写入
   `../Compilation/data/model/BEVDet/r1.onnx`、`../Compilation/data/BEVDet/calibration/` 与 `frames/`。
 - **编译部署**：`/home/fjm/tong/Compilation/app/BEVDet`（参考官方
   `app/vision_bev/mod/bevdet`、`app/vision_occ/flashocc`、`app/sparse`）。
-  OMG 编译生成 `tmp_models/BEVDet.ortm`；`bash 05_inference.sh` 在 `results/r1/<UTC>_perf_<rand>/summary.txt` 归档单核估算与 `PC process wall time`（约 3.0 s PC 墙钟，7.93 fps / 约 126 ms/帧；结果按模型版本分目录，后续 r2/r3 分别归档到 `results/r2/`、`results/r3/`）；
+  OMG 编译生成 `tmp_models/BEVDet.ortm`；`bash 05_inference.sh` 在 `results/r1/<UTC>_perf_<rand>/summary.txt` 归档单核估算与 `PC process wall time`（新 r1：约 3.0 s PC 墙钟，6.17 fps / 约 162 ms/帧；结果按模型版本分目录，后续 r2/r3 分别归档到 `results/r2/`、`results/r3/`）；
   C++ 检测/占用解码 + OpenCV 可视化程序 `sample_bevdet_occ`。
   （`data/BEVDet/calibration/dataset.txt` 与 `app/BEVDet/input_cfg.yml` 由 `02_preprocess.sh`/`00_init.sh` 生成。）
 

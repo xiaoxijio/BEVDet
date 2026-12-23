@@ -1,16 +1,16 @@
 #!/usr/bin/env python
-"""Validate the ep1 BEVDet(det) + FlashOCC(occ) checkpoint on nuScenes val.
+"""在 nuScenes val 上验证 ep1 BEVDet（检测）+ FlashOCC（占用）权重。
 
-Typical usage (only config / checkpoint / output dir are needed):
+典型用法（只需要配置路径、权重路径、输出目录）：
     python ep1_tools/validate_ckpt.py configs/ep1/r1.py ckpt/r1.pth val/r1/
 
-Outputs (all under <out_dir>; default is val/<checkpoint name>/):
-    <out_dir>/validate_<name>.json   result summary: mAP / NDS / occ_mIoU first
-    <out_dir>/validate_<name>.log    full log, starting with the result block
-    <out_dir>/bbox/                  official nuScenes detection eval outputs
+输出（全部位于 <out_dir>；默认 val/<checkpoint 文件名>/）：
+    <out_dir>/validate_<name>.json   结果汇总：开头即 mAP / NDS / occ_mIoU
+    <out_dir>/validate_<name>.log    完整日志，开头即 RESULT 结果块
+    <out_dir>/bbox/                  nuScenes 官方检测评估原始输出
 
-Both detection (official nuScenes protocol) and occupancy (18-class mIoU,
-mask_camera=True, center-cropped 128^3 GT) are always evaluated together.
+检测（nuScenes 官方协议）与占用（18 类 mIoU，mask_camera=True，
+GT 中心裁剪 128^3）始终一起评估。
 """
 import argparse
 import json
@@ -47,15 +47,15 @@ class Tee(object):
 def parse_args():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('config', nargs='?', default='configs/ep1/r1.py',
-                        help='config path (default: configs/ep1/r1.py)')
+                        help='配置路径（默认：configs/ep1/r1.py）')
     parser.add_argument('checkpoint', nargs='?', default='ckpt/r1.pth',
-                        help='checkpoint path (default: ckpt/r1.pth)')
+                        help='权重路径（默认：ckpt/r1.pth）')
     parser.add_argument('out_dir', nargs='?', default=None,
-                        help='output directory '
-                             '(default: val/<checkpoint name>/, e.g. val/r1/)')
-    # optional debugging knobs; production runs do not need them
+                        help='输出目录'
+                             '（默认：val/<checkpoint 文件名>/，例如 val/r1/）')
+    # 可选调试参数，正式评估不需要设置
     parser.add_argument('--max-frames', type=int, default=0,
-                        help='only run the first N val frames (0 = full val)')
+                        help='只评估前 N 帧 val 数据（0 表示全量 val）')
     parser.add_argument('--gpu-id', type=int, default=0)
     parser.add_argument('--workers', type=int, default=4)
     return parser.parse_args()
@@ -160,7 +160,7 @@ def main():
                     flush=True)
         infer_time = time.time() - t0
 
-        # ---------------- occupancy mIoU ----------------
+        # ---------------- 占用 mIoU ----------------
         metric = Metric_mIoU(
             num_classes=18, use_lidar_mask=False, use_image_mask=True)
         for i, res in enumerate(results):
@@ -176,7 +176,7 @@ def main():
         occ_iou = metric.per_class_iu(metric.hist)
         occ_miou = float(np.nanmean(occ_iou[:17]) * 100.0)
 
-        # ---------------- detection mAP / NDS ----------------
+        # ---------------- 检测 mAP / NDS ----------------
         bbox_metrics = None
         mAP = None
         NDS = None
@@ -194,7 +194,7 @@ def main():
             print('WARNING: partial val run (%d/%d frames); skip official '
                   'nuScenes bbox evaluation.' % (total, len(dataset)))
 
-        # ---------------- unified result block ----------------
+        # ---------------- 统一结果块 ----------------
         print('\n')
         print('================ RESULT ================')
         print('mAP        : %s' % ('%.4f' % mAP if mAP is not None else 'skipped'))
@@ -222,7 +222,7 @@ def main():
                 if k in bbox_metrics:
                     print('  %-22s %.4f' % (cls, bbox_metrics[k]))
 
-        # ---------------- save summary json ----------------
+        # ---------------- 保存汇总 json ----------------
         def clean(v):
             v = float(v * 100.0)
             return None if not np.isfinite(v) else round(v, 2)
@@ -252,7 +252,7 @@ def main():
     finally:
         sys.stdout = orig_stdout
 
-    # write log file with the RESULT block at the very top
+    # 写日志文件，并将 RESULT 结果块放在文件最开头
     full = ''.join(tee.buf)
     idx = full.find('================ RESULT ================')
     if idx >= 0:

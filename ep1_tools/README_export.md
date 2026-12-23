@@ -12,8 +12,8 @@ conda activate bevdet
 python ep1_tools/export_onnx.py configs/ep1/r1.py ckpt/r1.pth onnx/r1.onnx
 ```
 
-默认参数：`configs/ep1/r1.py`、`ckpt/r1.pth`、`onnx/r1.onnx`、`--n-cap 112000`、
-`--v-cap 8192`、`--num-calib-frames 4`、`--compile-data-root ../Compilation/data`。
+默认参数：`configs/ep1/r1.py`、`ckpt/r1.pth`、`onnx/r1.onnx`、`--n-cap 200000`、
+`--v-cap 16384`、`--num-calib-frames 4`、`--compile-data-root ../Compilation/data`。
 
 ## 输出
 
@@ -48,12 +48,16 @@ val/r1/export_r1.txt             # ORT vs PyTorch 校验记录 + 接口/算子/�
 | 名称 | 类型 | 形状 | 说明 |
 |---|---|---|---|
 | `img` | float32 | `[6, 3, 256, 704]` | 6 路相机 `PrepareImageInputs` 输入（同官方 `_6x3x256x704.bin`） |
-| `ranks_depth` | int32 | `[112000]` | 按 BEV 体素排序的有效点索引（展平 `depth[6,44,16,44]` / volume 行号）；补位 `N_ALL=185856`（零行） |
-| `ends` | int32 | `[8192]` | 每个 BEV 体素在排序数组中的 cumsum 结束位置；补位最后一个有效 end |
-| `rank_starts` | int32 | `[8192]` | 每个 BEV 体素编号 `y*128+x`；补位 `DUMMY=16384` |
+| `ranks_depth` | int32 | `[200000]` | 按 BEV 体素排序的有效点索引（展平 `depth[6,59,16,44]` / volume 行号）；补位 `N_ALL=249216`（零行） |
+| `ends` | int32 | `[16384]` | 每个 BEV 体素在排序数组中的 cumsum 结束位置；补位最后一个有效 end |
+| `rank_starts` | int32 | `[16384]` | 每个 BEV 体素编号 `y*128+x`；补位 `DUMMY=16384` |
 
-`N_CAP/V_CAP` 可通过 `--n-cap/--v-cap` 调整；nuScenes val 两套标定实测
-`N_kept ≈ 106882..107252`，`N_vox ≈ 6534..6946`。
+新几何：`6×59×16×44 = 249,216` 点（旧 25.6m 版本为 `6×44×16×44 = 185,856`，已不兼容删除）。
+nuScenes val 实测 `N_kept ≈ 179,300..179,971`（4 帧校准：179,328 / 179,804 / 179,811 / 179,513），
+`N_vox` 最大约 11,977（4 帧校准：11,430 / 11,705 / 11,708 / 11,503），
+因此默认 `N_CAP=200000`、`V_CAP=16384`（上限 `128×128=16384`，dummy 仍为 16384）。
+C++ 侧输入缓冲按 ONNX 输入 shape 动态分配，校准/帧 bin 与 `input_cfg.yml` 已按新的
+`[200000] / [16384] / [16384]` 重新生成。
 
 主机侧索引生成（参考 `export_onnx.py::geometry_indices()`）：
 `BEVDet.prepare_inputs → get_lidar_coor → voxel_pooling_prepare_v2`，得到
@@ -74,18 +78,26 @@ val/r1/export_r1.txt             # ORT vs PyTorch 校验记录 + 接口/算子/�
 
 ## 适配编译的处理
 
-共 187 个算子，OMG 2.1.6 `--target LQ560ProV200 --check` 全部 NPU Supported：
+共 190 个算子，OMG 2.1.6 `--target LQ560ProV200 --check` 全部 NPU Supported：
 
 ```text
-Conv 88, Clip 33, Relu 23, Add 16, Slice 4, Unsqueeze 4, Resize 3, Concat 3,
+Conv 88, Clip 33, Relu 23, Add 16, Slice 6, Resize 4, Unsqueeze 4, Concat 3,
 Transpose 2, Reshape 2, Gather 2, Softmax 1, Mul 1, CumSum 1, Sub 1, Cast 1,
 ScatterND 1, Softplus 1
 ```
 
+**占用分支裁剪 + 上采样**（新 r1 几何）：共享 BEV 为 `128×128@0.8m (±51.2m)`，
+`R1OnnxWrapper.forward` 的 occ 分支与 `BEVDetDetOcc._occ_feat` 完全一致：
+中心裁剪 `64×64 (±25.6m@0.8m)`（2 个 Slice，对应起点由 0/32 变 32/96）→
+`F.interpolate(..., size=(128,128), mode='bilinear', align_corners=False)` →
+`occ_head.forward_nchw`；导出后多出的 1 个 Resize 与原有 3 个 Resize 一起固化为
+常量 `sizes` + `coordinate_transformation_mode=pytorch_half_pixel`。
+最终 `occ` 输出仍为 `[1,288,128,128]`，对应中心 `±25.6m@0.4m`，C++ 占用解码/可视化不变。
+
 1. **动态几何索引输入**：view transformer 用标准算子
    `Gather -> Mul -> CumSum -> Gather -> Sub -> ScatterND` 完成 voxel pooling，不依赖 CUDA `bev_pool_v2`；
    几何索引由主机逐帧提供（`ranks_depth / ends / rank_starts`）。
-2. **静态 shape 清理**：导出后折叠 Constant、把 3 个 `Resize` 固定为常量 `sizes` 且设为
+2. **静态 shape 清理**：导出后折叠 Constant、把 4 个 `Resize`（FPN 3 个 + occ 分支 1 个）固定为常量 `sizes` 且设为
    `coordinate_transformation_mode=pytorch_half_pixel`（与官方优化 ONNX 一致）、删除 tracing 动态 Shape 链、
    删除 Identity、DCE，并用 `onnx.shape_inference` 断言全部张量 shape 静态。
 3. **干净的 ScatterND 导出**：通过 `torch.library` 注册 `bevdet_ops::scatter_nd`，
@@ -98,16 +110,18 @@ ScatterND 1, Softplus 1
 6. **量化**：默认 `MaxMin / S8 / weight per-channel`，4 帧校准（覆盖 val 两种相机标定）。
    正式上板可扩充校准帧，参考 `app/sparse` 对几何/索引路径加 `quant_tensors: FP16` 或 QAT。
 
-## 校验结果（3090，ckpt/r1.pth）
+## 校验结果（3090，ckpt/r1.pth 新配置，仅部分训练）
 
 ```text
 Calibration frames: [1727, 2103, 3133, 5042]
-frame=0 idx=1727 n_kept=107031 n_vox=6653 max_abs_diff=0.00284
-frame=1 idx=2103 n_kept=106882 n_vox=6868 max_abs_diff=0.00352
-frame=2 idx=3133 n_kept=106882 n_vox=6871 max_abs_diff=0.00385
-frame=3 idx=5042 n_kept=107252 n_vox=6722 max_abs_diff=0.00478
+frame=0 idx=1727 n_kept=179328 n_vox=11430 max_abs_diff=0.0316305 max_rel_diff=0.00818
+frame=1 idx=2103 n_kept=179804 n_vox=11705 max_abs_diff=0.0104933 max_rel_diff=0.00327
+frame=2 idx=3133 n_kept=179811 n_vox=11708 max_abs_diff=0.00519753 max_rel_diff=0.00462
+frame=3 idx=5042 n_kept=179513 n_vox=11503 max_abs_diff=0.0460806 max_rel_diff=0.00586
 wrapper_vs_model idx=1727 reg:0 height:0 dim:0 rot:0 vel:0 heatmap:0 occ:0
 ```
 
-（`max_abs_diff` 为 7 个输出中最大绝对误差，ORT 1.18 CPU vs PyTorch wrapper；occ logits 幅值约 45，
-属于浮点累加/算子融合差异；校验容差 1e-2。）
+（完整逐输出数值见 `val/r1/export_r1.txt`。`max_abs_diff` 为 7 个输出中最大绝对误差，
+ORT 1.18 CPU vs PyTorch wrapper；新 ckpt 的 `vel` 输出幅值可达 ~11，绝对误差 ~0.03 对应
+相对误差 ~0.3%；校验容差为 `atol=1e-2, rtol=1e-2`（`|err| <= 1e-2 + 1e-2*|ref|`），
+`wrapper_vs_model` 逐输出完全一致，说明裁剪/上采样与导出图正确。）

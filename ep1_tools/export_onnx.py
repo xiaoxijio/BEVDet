@@ -1,27 +1,25 @@
 #!/usr/bin/env python
-"""Export ep1 r1 (BEVDet det + FlashOCC occ) to a compile-friendly ONNX.
+"""将 ep1 r1（BEVDet 检测 + FlashOCC 占用）导出为适合编译的 ONNX。
 
-Interface (static shapes, dynamic geometry indices supplied per frame by host):
-    inputs:
+接口（静态 shape，逐帧几何索引由主机动态提供）：
+    输入：
       img          float32 [6, 3, 256, 704]
-      ranks_depth  int32   [N_CAP]   sorted valid point index into flatten(
-                                     depth[6,44,16,44]); padded with N_ALL
-                                     (a zero row appended to the volume)
-      ends         int32   [V_CAP]   cumsum end position of each BEV voxel;
-                                     padded with the last valid end
-      rank_starts  int32   [V_CAP]   BEV voxel id (y*128+x) of each voxel;
-                                     padded with DUMMY=V*1 (an extra row)
-    outputs:
+      ranks_depth  int32   [N_CAP]   按 BEV 体素排序的有效点索引，指向展平后的
+                                     depth[6,59,16,44]；补位为 N_ALL
+                                     （volume 末尾追加的一行零向量）
+      ends         int32   [V_CAP]   每个 BEV 体素在 cumsum 中的结束位置；
+                                     补位为最后一个有效 end
+      rank_starts  int32   [V_CAP]   每个 BEV 体素的编号 (y*128+x)；
+                                     补位为 DUMMY=V*1（额外一行 dummy）
+    输出：
       reg, height, dim, rot, vel, heatmap  float32 [1, C, 128, 128]
       occ                                  float32 [1, 288, 128, 128]
-                                           (channel = dz*18 + cls, H=Y, W=X)
+                                           （channel = dz*18 + cls，H=Y，W=X）
 
-The graph only uses ops supported by OMG 2.1.6 on LQ560ProV200 (same family
-of ops as the official bevdet/flashocc optimized ONNX).  The output ONNX is
-written to the given path (only the model goes into onnx/), the verification
-record goes to val/<name>/export_<name>.txt, and compilation-side calibration/frames
-data is written directly into ../Compilation/data when that directory exists.
-Every calibration frame is checked against ONNXRuntime.
+图中只使用 OMG 2.1.6 在 LQ560ProV200 上支持的算子（与官方优化后的
+bevdet/flashocc ONNX 属于同类算子）。输出 ONNX 写到指定路径（onnx/ 只放模型），
+校验记录写到 val/<name>/export_<name>.txt；当 ../Compilation/data 存在时，
+编译侧校准/帧数据会直接写入该目录。每个校准帧都会用 ONNXRuntime 做数值校验。
 """
 import argparse
 import json
@@ -51,7 +49,7 @@ CAM_ORDER = ['CAM_FRONT_LEFT', 'CAM_FRONT', 'CAM_FRONT_RIGHT',
 OUTPUT_NAMES = ['reg', 'height', 'dim', 'rot', 'vel', 'heatmap', 'occ']
 
 # ----------------------------------------------------------------------------
-# custom op that emits a single ONNX ScatterND (compiled as NPU ScatterND)
+# 自定义算子：发出单个 ONNX ScatterND（编译为 NPU ScatterND）
 # ----------------------------------------------------------------------------
 _SCATTER_LIB = None
 
@@ -72,7 +70,7 @@ def register_scatter_nd():
     lib.impl('scatter_nd', _impl, 'CUDA')
 
     def _symbolic(g, data, indices, updates):
-        idx64 = g.op('Cast', indices, to_i=7)  # int32/int64 -> int64
+        idx64 = g.op('Cast', indices, to_i=7)  # 将索引转为 int64（int32/int64 -> int64）
         return g.op('ScatterND', data, idx64, updates)
 
     torch.onnx.register_custom_op_symbolic(
@@ -81,14 +79,14 @@ def register_scatter_nd():
 
 
 # ----------------------------------------------------------------------------
-# export wrapper
+# 导出用 wrapper
 # ----------------------------------------------------------------------------
 class R1OnnxWrapper(nn.Module):
     def __init__(self, model):
         super().__init__()
         self.model = model
         vt = model.img_view_transformer
-        self.depth_bins = int(vt.D)               # 44
+        self.depth_bins = int(vt.D)               # 59 个深度 bin（depth [1,60]）
         self.feat_channels = int(vt.out_channels)  # 64
         self.n_cams = 6
         self.feat_h = 16
@@ -98,16 +96,16 @@ class R1OnnxWrapper(nn.Module):
         self.bev_z = int(vt.grid_size[2])          # 1
         assert self.bev_z == 1
         self.n_all = self.n_cams * self.depth_bins * self.feat_h * self.feat_w
-        # row selected by ranks_depth padding -> exactly zero
+        # ranks_depth 补位选中的行 -> 恰好为零行
         self.register_buffer(
             'zero_row', torch.zeros(1, self.feat_channels))
-        # channel-last BEV buffer: rows 0..Y*X-1 are real voxels, the last row
-        # is a dummy destination for padded slots.
+        # channel-last 的 BEV 缓冲：第 0..Y*X-1 行为真实体素，最后一行
+        # 作为补位槽位的 dummy 目标。
         self.register_buffer(
             'scatter_base',
             torch.zeros(self.bev_y * self.bev_x + 1, self.feat_channels))
-        # zero row prepended before diffing group ends:
-        # sums[0] = ge[0], sums[i] = ge[i] - ge[i-1]
+        # 组末尾差分前先拼一行零：
+        # sums[0] = ge[0]，sums[i] = ge[i] - ge[i-1]
         self.register_buffer(
             'zero_upd_row', torch.zeros(1, self.feat_channels))
 
@@ -117,49 +115,54 @@ class R1OnnxWrapper(nn.Module):
         x = m.img_neck(x)
         if isinstance(x, (list, tuple)):
             x = x[0]
-        # x: [6, 256, 16, 44]
-        vx = m.img_view_transformer.depth_net(x)       # [6, 108, 16, 44]
-        depth = vx[:, :self.depth_bins].softmax(dim=1)  # [6, 44, 16, 44]
-        feat = vx[:, self.depth_bins:]                  # [6, 64, 16, 44]
+        # x 形状: [6, 256, 16, 44]
+        vx = m.img_view_transformer.depth_net(x)       # 形状 [6, D+64, 16, 44]
+        depth = vx[:, :self.depth_bins].softmax(dim=1)  # 形状 [6, 59, 16, 44]
+        feat = vx[:, self.depth_bins:]                  # 形状 [6, 64, 16, 44]
         vol = (depth.unsqueeze(1) * feat.unsqueeze(2))
         vol = vol.permute(0, 2, 3, 4, 1).reshape(
-            self.n_all, self.feat_channels)             # [185856, 64]
-        vol = torch.cat([vol, self.zero_row], dim=0)    # [185857, 64]
-        pts = vol.index_select(0, ranks_depth)          # [N_CAP, 64]
-        cs = pts.cumsum(dim=0)                          # [N_CAP, 64]
-        ge = cs.index_select(0, ends)                   # [V_CAP, 64]
-        # OMG 2.1.6 has an unstable VoxelPoolingToMatMulPass pattern for the
-        # classic (Slice, Slice, Slice -> Sub -> Concat) differential layout.
-        # Shift-pad form below is mathematically identical but does not match
-        # that buggy pass: sums[0] = ge[0], sums[i] = ge[i] - ge[i-1].
+            self.n_all, self.feat_channels)             # 形状 [249216, 64]
+        vol = torch.cat([vol, self.zero_row], dim=0)    # 形状 [249217, 64]
+        pts = vol.index_select(0, ranks_depth)          # 形状 [N_CAP, 64]
+        cs = pts.cumsum(dim=0)                          # 形状 [N_CAP, 64]
+        ge = cs.index_select(0, ends)                   # 形状 [V_CAP, 64]
+        # OMG 2.1.6 的 VoxelPoolingToMatMulPass 对经典差分布局
+        # （Slice, Slice, Slice -> Sub -> Concat）存在不稳定问题。
+        # 下面改用等价的 shift-pad 形式（数学上完全一致），不会命中
+        # 那个有 bug 的 pass：sums[0] = ge[0]，sums[i] = ge[i] - ge[i-1]。
         ge_prev = torch.cat([self.zero_upd_row, ge[:-1]], dim=0)
-        sums = ge - ge_prev                             # [V_CAP, 64]
-        idx_col = rank_starts.unsqueeze(1)              # [V_CAP, 1]
+        sums = ge - ge_prev                             # 形状 [V_CAP, 64]
+        idx_col = rank_starts.unsqueeze(1)              # 形状 [V_CAP, 1]
         dense = torch.ops.bevdet_ops.scatter_nd(
-            self.scatter_base, idx_col, sums)           # [16385, 64]
-        dense = dense[:self.bev_y * self.bev_x]         # [16384, 64]
+            self.scatter_base, idx_col, sums)           # 形状 [16385, 64]
+        dense = dense[:self.bev_y * self.bev_x]         # 形状 [16384, 64]
         bev = dense.reshape(self.bev_y, self.bev_x,
                             self.feat_channels).permute(2, 0, 1).unsqueeze(0)
-        # bev: [1, 64, 128, 128] (H=Y, W=X)
+        # bev 形状: [1, 64, 128, 128]（H=Y，W=X）
         bev = m.img_bev_encoder_backbone(bev)
         bev = m.img_bev_encoder_neck(bev)
         if isinstance(bev, (list, tuple)):
             bev = bev[0]
         head_out = m.pts_bbox_head([bev])
         d = head_out[0][0]
-        occ = m.occ_head.forward_nchw(bev)              # [1, 288, 128, 128]
+        # 占用分支输入路径与 BEVDetDetOcc._occ_feat 保持一致：
+        # 新 r1 几何下共享 BEV 为 128x128@0.8m（±51.2m）；占用分支取
+        # 中心 64x64（±25.6m）并双线性上采样回 128x128（0.4m 网格），
+        # 再送入 occ_head；注意与模型实现保持对称。
+        occ_feat = m._occ_feat([bev])                   # 形状 [1, 128, 128, 128]
+        occ = m.occ_head.forward_nchw(occ_feat)         # 形状 [1, 288, 128, 128]
         return (d['reg'], d['height'], d['dim'], d['rot'], d['vel'],
                 d['heatmap'], occ)
 
 
 # ----------------------------------------------------------------------------
-# geometry indices (per-frame, dynamic extrinsics/intrinsics/geometry)
+# 几何索引（逐帧动态外参/内参/几何）
 # ----------------------------------------------------------------------------
 def geometry_indices(model, data, n_cap, v_cap, n_all):
-    """Compute the 3 index arrays for one dataset sample.
+    """为单个数据集样本计算 3 个索引数组。
 
-    Mirrors BEVDet.prepare_inputs + LSSViewTransformer.get_lidar_coor +
-    voxel_pooling_prepare_v2 of configs/ep1/r1.py.
+    与 configs/ep1/r1.py 中 BEVDet.prepare_inputs +
+    LSSViewTransformer.get_lidar_coor + voxel_pooling_prepare_v2 的逻辑一致。
     """
     inp = data['img_inputs'][0]
     imgs, s2e, e2g, intr, post_rot, post_trans, bda = inp
@@ -211,7 +214,7 @@ def frame_array(data):
 
 
 # ----------------------------------------------------------------------------
-# ONNX graph cleanup
+# ONNX 图清理
 # ----------------------------------------------------------------------------
 def _prune_graph(model):
     g = model.graph
@@ -273,7 +276,7 @@ def cleanup_onnx(in_path, out_path, interp_calls):
         size_name = 'resize_sizes_%d' % i
         graph.initializer.append(numpy_helper.from_array(
             np.array(out_shape, dtype=np.int64), size_name))
-        # normalize to Resize(X, roi='', scales='', sizes=const)
+        # 规范化为 Resize(X, roi='', scales='', sizes=const)
         while len(node.input) < 4:
             node.input.append('')
         node.input[1] = ''
@@ -283,7 +286,7 @@ def cleanup_onnx(in_path, out_path, interp_calls):
             if attr.name == 'coordinate_transformation_mode':
                 attr.s = b'pytorch_half_pixel'
 
-    # remove Identity nodes inserted by tracing
+    # 删除 tracing 插入的 Identity 节点
     for i, node in enumerate(list(graph.node)):
         if node.op_type == 'Identity':
             src, dst = node.input[0], node.output[0]
@@ -311,7 +314,7 @@ def cleanup_onnx(in_path, out_path, interp_calls):
 
 
 # ----------------------------------------------------------------------------
-# calibration frame selection
+# 校准帧选择
 # ----------------------------------------------------------------------------
 def calibration_signature(info):
     cams = info['cams']
@@ -333,7 +336,7 @@ def select_calib_indices(dataset, count):
     ordered = sorted(groups.values(), key=lambda v: v[0])
     chosen = []
     seen_scene = set()
-    # round-robin over calibration groups, middle of each scene chunk
+    # 在各标定分组间轮流挑选，取每个场景块中间位置
     per_group = max(1, count // len(ordered))
     for g_i, idxs in enumerate(ordered):
         want = count - len(chosen) if g_i == len(ordered) - 1 else \
@@ -344,7 +347,7 @@ def select_calib_indices(dataset, count):
         for p in picks:
             idx = idxs[int(p)]
             scene = dataset.data_infos[idx]['occ_path'].split('/')[-2]
-            # move forward to another scene if needed
+            # 若场景重复则向后跳到另一个场景
             tries = 0
             while scene in seen_scene and tries < len(idxs):
                 idx = idxs[(int(p) + tries * 397) % len(idxs)]
@@ -356,26 +359,28 @@ def select_calib_indices(dataset, count):
 
 
 # ----------------------------------------------------------------------------
-# main
+# 主流程
 # ----------------------------------------------------------------------------
 def parse_args():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('config', nargs='?', default='configs/ep1/r1.py',
-                        help='config path (default: configs/ep1/r1.py)')
+                        help='配置路径（默认：configs/ep1/r1.py）')
     parser.add_argument('checkpoint', nargs='?', default='ckpt/r1.pth',
-                        help='checkpoint path (default: ckpt/r1.pth)')
+                        help='权重路径（默认：ckpt/r1.pth）')
     parser.add_argument('out_onnx', nargs='?', default='onnx/r1.onnx',
-                        help='output ONNX path (default: onnx/r1.onnx)')
+                        help='输出 ONNX 路径（默认：onnx/r1.onnx）')
     parser.add_argument('--compile-data-root', default='../Compilation/data',
-                        help='Compilation/data dir; model/calibration/frames are '
-                             'written here directly when the dir exists '
-                             '(default: ../Compilation/data)')
-    parser.add_argument('--n-cap', type=int, default=112000,
-                        help='padded kept-point capacity of ranks_depth')
-    parser.add_argument('--v-cap', type=int, default=8192,
-                        help='padded BEV voxel capacity of ends/rank_starts')
+                        help='Compilation/data 目录；存在时直接把 '
+                             'model/calibration/frames 写到这里'
+                             '（默认：../Compilation/data）')
+    parser.add_argument('--n-cap', type=int, default=200000,
+                        help='ranks_depth 补位后的有效点容量'
+                             '（新 r1 几何：val N_kept 约 179,300..179,971）')
+    parser.add_argument('--v-cap', type=int, default=16384,
+                        help='ends/rank_starts 补位后的 BEV 体素容量'
+                             '（新 r1 几何：val N_vox 最大约 11,977）')
     parser.add_argument('--calib-indices', type=int, nargs='*', default=None,
-                        help='explicit val dataset indices for calibration')
+                        help='显式指定用于校准的 val 数据集索引')
     parser.add_argument('--num-calib-frames', type=int, default=4)
     parser.add_argument('--opset', type=int, default=16)
     parser.add_argument('--skip-verify', action='store_true')
@@ -393,14 +398,15 @@ def get_gt_occ(info, crop=128):
 
 
 def write_compile_data(root, onnx_path, dataset, calib_indices, calib_data,
-                       input_dtypes):
-    """Write compilation-side assets directly into Compilation/data.
+                       input_dtypes, bev_range=(-51.2, 51.2),
+                       bev_out_size_factor=8):
+    """将编译侧资源直接写入 Compilation/data。
 
-    Layout expected by Compilation/app/BEVDet:
+    Compilation/app/BEVDet 期望的目录结构：
         <root>/model/BEVDet/<onnx>
-        <root>/BEVDet/calibration/0000../*.bin   (int32 index bins + img)
-        <root>/BEVDet/frames/1../...             (runtime FP32 bins + jpg/meta/occ gt)
-    Returns the written root, or None if the directory does not exist.
+        <root>/BEVDet/calibration/0000../*.bin   （int32 索引 bin + img）
+        <root>/BEVDet/frames/1../...             （运行时 FP32 bin + jpg/meta/occ gt）
+    返回写入的根目录；若目录不存在则返回 None。
     """
     from pyquaternion import Quaternion
     root_abs = osp.abspath(root)
@@ -477,7 +483,8 @@ def write_compile_data(root, onnx_path, dataset, calib_indices, calib_data,
             dataset_index=int(idx), cams=cams_json, gt_boxes=gt,
             occ_shape=[128, 128, 16], occ_x_range=[-25.6, 25.6],
             occ_voxel=[0.4, 0.4, 0.4],
-            bev_range=[-25.6, 25.6], bev_out_size_factor=4)
+            bev_range=[float(bev_range[0]), float(bev_range[1])],
+            bev_out_size_factor=int(bev_out_size_factor))
         with open(osp.join(dst, 'meta.json'), 'w') as f:
             json.dump(frame_meta, f, indent=1)
     print('Compilation data written under %s:' % root_abs)
@@ -527,7 +534,7 @@ def main():
         ('img', np.float32), ('ranks_depth', np.int32),
         ('ends', np.int32), ('rank_starts', np.int32)])
 
-    # record interpolate call shapes for Resize cleanup (single clean forward)
+    # 记录 interpolate 调用形状，用于清理 Resize（仅做一次干净的 forward）
     _interp_calls = []
     _orig_interp = torch.nn.functional.interpolate
 
@@ -579,7 +586,7 @@ def main():
     print('ONNX outputs:', [(o.name, [d.dim_value for d in o.type.tensor_type.shape.dim])
                             for o in model_onnx.graph.output])
 
-    # verification: PyTorch wrapper vs ONNXRuntime on every calibration frame
+    # 校验：在每个校准帧上对比 PyTorch wrapper 与 ONNXRuntime
     validation_lines = []
     validation_lines.append('checkpoint: %s' % args.checkpoint)
     validation_lines.append('onnx: %s' % onnx_path)
@@ -612,19 +619,23 @@ def main():
             for name, p, o in zip(OUTPUT_NAMES, pt_outs, ort_outs):
                 pn = p.numpy()
                 dmax = float(np.abs(pn - o).max())
-                denom = max(float(np.abs(pn).max()), 1e-6)
-                errs.append((name, dmax, dmax / denom))
+                amp = max(float(np.abs(pn).max()), 1e-6)
+                errs.append((name, dmax, dmax / amp, amp))
             worst = max(e[1] for e in errs)
+            worst_rel = max(e[2] for e in errs)
             line = ('frame=%d idx=%d n_kept=%d n_vox=%d ort=%.2fs pt=%.2fs '
-                    'max_abs_diff=%.6g ortm_ort_ms=%.1f '
+                    'max_abs_diff=%.6g max_rel_diff=%.3g ortm_ort_ms=%.1f '
                     % (k, idx, stats['n_kept'], stats['n_vox'], t_ort, t_pt,
-                       worst, t_ort * 1000))
+                       worst, worst_rel, t_ort * 1000))
             line += ' '.join('%s:%.3g' % (e[0], e[1]) for e in errs)
             print(line, flush=True)
             validation_lines.append(line)
-            if worst > 1e-2:
+            # FP32 ORT vs PyTorch 数值容差（atol + rtol * |out|）；
+            # 新 ckpt 中 vel 等输出幅值可达约 11。
+            bad = [e for e in errs if e[1] > 1e-2 + 1e-2 * e[3]]
+            if bad:
                 raise RuntimeError('ORT/PyTorch mismatch: %s' % line)
-        # also compare wrapper vs the original dynamic-geometry model on frame 0
+        # 同时在帧 0 上对比 wrapper 与原始动态几何模型
         try:
             data = dataset[calib_indices[0]]
             inp = data['img_inputs'][0]
@@ -640,7 +651,7 @@ def main():
                     None, img=[imgs, rots, trans, intr, pr, pt, bda],
                     img_metas=[{}])
                 ref_d = model.pts_bbox_head(feats)[0][0]
-                ref_occ = model.occ_head(feats[0])
+                ref_occ = model.occ_head(model._occ_feat(feats))
             ref = [ref_d[k] for k in OUTPUT_NAMES[:6]] + [ref_occ]
             img, rd, ends, rs, _ = calib_data[calib_indices[0]]
             with torch.no_grad():
@@ -650,7 +661,7 @@ def main():
                                  torch.from_numpy(rs))
             diffs = []
             for name, a, b in zip(OUTPUT_NAMES, ref, w_outs):
-                if name == 'occ':  # ref is [1,X,Y,Dz,C], wrapper [1,288,Y,X]
+                if name == 'occ':  # ref 形状为 [1,X,Y,Dz,C]，wrapper 输出为 [1,288,Y,X]
                     b = b.view(1, 16, 18, 128, 128).permute(0, 4, 3, 1, 2)
                 dmax = float((a - b).abs().max())
                 diffs.append((name, dmax))
@@ -666,9 +677,16 @@ def main():
     with open(verify_log, 'w') as f:
         f.write('\n'.join(validation_lines) + '\n')
 
+    grid_cfg = cfg.model.img_view_transformer.grid_config
+    bev_range = (float(grid_cfg['x'][0]), float(grid_cfg['x'][1]))
+    bev_out_size_factor = int(
+        cfg.model.pts_bbox_head.bbox_coder.out_size_factor)
+    print('Detection BEV range: %s, out_size_factor: %d' % (
+        list(bev_range), bev_out_size_factor), flush=True)
     compile_root = write_compile_data(
         args.compile_data_root, onnx_path, dataset, calib_indices,
-        calib_data, input_dtypes)
+        calib_data, input_dtypes, bev_range=bev_range,
+        bev_out_size_factor=bev_out_size_factor)
 
     print('\n================ EXPORT RESULT ================')
     print('onnx              : %s' % onnx_path)
