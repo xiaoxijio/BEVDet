@@ -36,6 +36,7 @@ depth/feat 再相乘，并在转置后的 (C, N_kept) 布局上沿最后一维 c
 """
 _base_ = ['../_base_/default_runtime.py']
 
+
 point_cloud_range = [-51.2, -51.2, -5.0, 51.2, 51.2, 3.0]
 # nuScenes 检测通常使用 10 个类别
 class_names = [
@@ -315,6 +316,8 @@ custom_hooks = [
         type='MEGVIIEMAHook',
         init_updates=10560,
         priority='NORMAL',
+        # 只保留最近 2 轮的 EMA 权重 epoch_*_ema.pth
+        max_keep_ckpts=2,
     ),
 ]
 
@@ -322,4 +325,5 @@ custom_hooks = [
 #   python tools/build_onnx_init_ckpt.py configs/ep1/r1.py
 load_from = 'ckpts/ep1_onnx_init.pth'
 # fp16 = dict(loss_scale='dynamic')
-checkpoint_config = dict(interval=1, max_keep_ckpts=5)
+# 只保留最后 1 轮普通权重 epoch_N.pth（最新一轮），EMA 保留最近 2 轮
+checkpoint_config = dict(interval=1, max_keep_ckpts=1)

@@ -159,6 +159,68 @@ class LSSViewTransformerOnnx(LSSViewTransformer):
             ).sum() / max(1.0, fg_mask.sum())
         return depth_loss
 
+    def voxel_pooling_prepare_v2(self, coor):
+        """voxel pooling 前的索引准备（优化版，与父类数值等价）。
+
+        相对父类实现减少大张量构造/搬运（batch16、59 bins 时原始实现每步会
+        产生多份 4M 点的 int64/展开 tensor，占用显存且拖慢速度）：
+          * 坐标网格索引直接转 int32（原实现先转 int64 再拼 batch_id）；
+          * 不再构造 ``ranks_feat`` 的 (B,N,D,H,W) 展开张量，而是根据保留下来的
+            点索引直接计算 feat 索引 ``(b*N+n)*H*W + h*W + w``；
+          * 不再构造 ``batch_idx`` 并 concat 到 coor 上，直接由原始点索引算出
+            batch 编号，从而少一次 4M×4 的 int64 拼接和一次 96MB 的 int64 转换；
+          * 输出仍是 int32 的 ranks_* / interval_*，与父类接口一致。
+        """
+        B, N, D, H, W, _ = coor.shape
+        num_points = B * N * D * H * W
+        num_per_batch = N * D * H * W
+        HW = H * W
+        device = coor.device
+        X = int(self.grid_size[0])
+        Y = int(self.grid_size[1])
+        Z = int(self.grid_size[2])
+        lower = self.grid_lower_bound.to(device)
+        interval = self.grid_interval.to(device)
+        # (B,N,D,H,W,3) -> (num_points,3) int32（long() 截断行为与 int32 相同）
+        coor = ((coor - lower) / interval).to(torch.int32).view(
+            num_points, 3)
+        ix = coor[:, 0]
+        iy = coor[:, 1]
+        iz = coor[:, 2]
+        kept = ((ix >= 0) & (ix < X) & (iy >= 0) & (iy < Y) &
+                (iz >= 0) & (iz < Z))
+        idx = torch.nonzero(kept, as_tuple=False).squeeze(1)
+        if idx.numel() == 0:
+            return None, None, None, None, None
+        coor = coor.index_select(0, idx)                  # (N_kept, 3) int32
+        ranks_depth = idx.to(torch.int32)                 # 原实现为 int32
+        ranks_feat = ((idx // (D * HW)) * HW +
+                      (idx % HW)).to(torch.int32)
+        batch_idx = torch.div(
+            idx, num_per_batch, rounding_mode='floor').to(torch.int32)
+        ranks_bev = (batch_idx * (Z * Y * X) + coor[:, 2] * (Y * X) +
+                     coor[:, 1] * X + coor[:, 0])
+        order = ranks_bev.argsort()
+        ranks_bev = ranks_bev.index_select(0, order)
+        ranks_depth = ranks_depth.index_select(0, order)
+        ranks_feat = ranks_feat.index_select(0, order)
+
+        starts = torch.ones(
+            ranks_bev.shape[0], device=device, dtype=torch.bool)
+        starts[1:] = ranks_bev[1:] != ranks_bev[:-1]
+        interval_starts = torch.where(starts)[0].to(torch.int32)
+        if interval_starts.numel() == 0:
+            return None, None, None, None, None
+        interval_lengths = torch.zeros_like(interval_starts)
+        interval_lengths[:-1] = (
+            interval_starts[1:] - interval_starts[:-1])
+        interval_lengths[-1] = ranks_bev.shape[0] - interval_starts[-1]
+        return (ranks_bev.to(torch.int32).contiguous(),
+                ranks_depth.to(torch.int32).contiguous(),
+                ranks_feat.to(torch.int32).contiguous(),
+                interval_starts.contiguous(),
+                interval_lengths.contiguous())
+
     def pool_by_ranks(self, depth, feat, ranks_depth, ranks_feat, ranks_bev,
                       interval_starts, interval_lengths):
         """使用标准算子完成 voxel pooling。
@@ -180,16 +242,20 @@ class LSSViewTransformerOnnx(LSSViewTransformer):
         C = feat.shape[2]
         # (B, N, D, H, W) -> (B*N*D*H*W,)，与 ranks_depth 的展平顺序一致
         depth_flat = depth.reshape(-1)
-        d_sel = depth_flat.index_select(0, ranks_depth.long())  # (N_kept,)
+        ranks_depth = ranks_depth.long()
+        ranks_feat = ranks_feat.long()
+        d_sel = depth_flat.index_select(0, ranks_depth)  # (N_kept,)
         # (B, N, C, H, W) -> (B, N, H, W, C) -> (B*N*H*W, C)
         feat_flat = feat.permute(0, 1, 3, 4, 2).reshape(-1, C)
-        f_sel = feat_flat.index_select(0, ranks_feat.long())    # (N_kept, C)
+        f_sel = feat_flat.index_select(0, ranks_feat)    # (N_kept, C)
         # 加权后转置为 (C, N_kept)，沿最后一维做 cumsum（GPU 上快约 6 倍）
         sel = (f_sel * d_sel.unsqueeze(1)).t().contiguous()     # (C, N_kept)
 
         cs = sel.cumsum(dim=1)                                  # (C, N_kept)
         # 每个体素分组最后一个点在 cumsum 中的位置
-        ends = interval_starts.long() + interval_lengths.long() - 1
+        interval_starts = interval_starts.long()
+        interval_lengths = interval_lengths.long()
+        ends = interval_starts + interval_lengths - 1
         group_ends = cs.index_select(1, ends)                   # (C, N_vox)
         # 组内求和 = cumsum 在分组末尾处差分，仍保持 (C, N_vox)
         sums = torch.cat([group_ends[:, :1],
@@ -198,7 +264,7 @@ class LSSViewTransformerOnnx(LSSViewTransformer):
         Z = int(self.grid_size[2])
         Y = int(self.grid_size[1])
         X = int(self.grid_size[0])
-        rank_starts = ranks_bev[interval_starts.long()].long()
+        rank_starts = ranks_bev[interval_starts].long()
         dense = sums.new_zeros((C, B * Z * Y * X))
         dense = dense.index_copy(1, rank_starts, sums)          # (C, B*Z*Y*X)
         # (C, B, Z, Y, X) -> (B, C, Z, Y, X)

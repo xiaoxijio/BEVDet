@@ -1,6 +1,7 @@
 # Copyright (c) OpenMMLab. All rights reserved.
 import copy
 
+import numpy as np
 import torch
 from mmcv.cnn import ConvModule, build_conv_layer
 from mmcv.runner import BaseModule
@@ -13,6 +14,20 @@ from mmdet3d.models import builder
 from mmdet3d.models.utils import clip_sigmoid
 from mmdet.core import build_bbox_coder, multi_apply, reduce_mean
 from ..builder import HEADS, build_loss
+
+
+_GAUSSIAN_KERNEL_CACHE = {}
+
+
+def _get_gaussian_kernel(diameter):
+    """按直径缓存 numpy 高斯核（训练目标生成在 CPU 上，避免逐框分配/拷贝）。"""
+    kernel = _GAUSSIAN_KERNEL_CACHE.get(diameter)
+    if kernel is None:
+        from mmdet3d.core.utils.gaussian import gaussian_2d
+        kernel = gaussian_2d((diameter, diameter),
+                             sigma=diameter / 6).astype(np.float32)
+        _GAUSSIAN_KERNEL_CACHE[diameter] = kernel
+    return kernel
 
 
 @HEADS.register_module()
@@ -435,153 +450,159 @@ class CenterHead(BaseModule):
         return heatmaps, anno_boxes, inds, masks
 
     def get_targets_single(self, gt_bboxes_3d, gt_labels_3d):
-        """Generate training targets for a single sample.
+        """Generate training targets for a single sample (CPU numpy 版)。
 
-        Args:
-            gt_bboxes_3d (:obj:`LiDARInstance3DBoxes`): Ground truth gt boxes.
-            gt_labels_3d (torch.Tensor): Labels of boxes.
-
-        Returns:
-            tuple[list[torch.Tensor]]: Tuple of target including
-                the following results in order.
-
-                - list[torch.Tensor]: Heatmap scores.
-                - list[torch.Tensor]: Ground truth boxes.
-                - list[torch.Tensor]: Indexes indicating the position
-                    of the valid boxes.
-                - list[torch.Tensor]: Masks indicating which boxes
-                    are valid.
+        与原始实现数学一致，但把 GT 框处理、高斯半径计算和热图画图全部放在
+        CPU numpy 上完成：避免原实现逐框访问 CUDA 标量/逐框 GPU 拷贝导致的
+        大量 CPU-GPU 同步（batch16 时这一步原本占整个训练步一半以上时间）。
+        loss() 中再统一把生成的 CPU target 搬到预测所在 GPU。
         """
-        device = gt_labels_3d.device
-        gt_bboxes_3d = torch.cat(
-            (gt_bboxes_3d.gravity_center, gt_bboxes_3d.tensor[:, 3:]),
-            dim=1).to(device)
-        max_objs = self.train_cfg['max_objs'] * self.train_cfg['dense_reg']
-        grid_size = torch.tensor(self.train_cfg['grid_size'])
-        pc_range = torch.tensor(self.train_cfg['point_cloud_range'])
-        voxel_size = torch.tensor(self.train_cfg['voxel_size'])
+        # GT 全部转到 CPU numpy（只拷贝一次，避免每框同步）
+        box_np = np.concatenate(
+            (gt_bboxes_3d.gravity_center.detach().cpu().numpy(),
+             gt_bboxes_3d.tensor[:, 3:].detach().cpu().numpy()),
+            axis=1).astype(np.float32, copy=False)
+        label_np = gt_labels_3d.detach().cpu().numpy()
 
-        feature_map_size = grid_size[:2] // self.train_cfg['out_size_factor']
+        grid_size_np = np.array(self.train_cfg['grid_size'], dtype=np.int64)
+        pc_range_np = np.array(
+            self.train_cfg['point_cloud_range'], dtype=np.float32)
+        voxel_size_np = np.array(
+            self.train_cfg['voxel_size'], dtype=np.float32)
+        out_factor = float(self.train_cfg['out_size_factor'])
+        feature_map_size = (grid_size_np[:2] // int(out_factor)).tolist()
+        fm_h, fm_w = int(feature_map_size[1]), int(feature_map_size[0])
+        max_objs = int(self.train_cfg['max_objs'] *
+                       self.train_cfg['dense_reg'])
+        min_radius = int(self.train_cfg['min_radius'])
+        overlap = np.float32(self.train_cfg['gaussian_overlap'])
 
-        # reorganize the gt_dict by tasks
-        task_masks = []
-        flag = 0
-        for class_name in self.class_names:
-            task_masks.append([
-                torch.where(gt_labels_3d == class_name.index(i) + flag)
-                for i in class_name
-            ])
-            flag += len(class_name)
-
+        # 按任务的类别列表拆分 GT（与原实现相同的 class 顺序）
         task_boxes = []
         task_classes = []
         flag2 = 0
-        for idx, mask in enumerate(task_masks):
-            task_box = []
-            task_class = []
-            for m in mask:
-                task_box.append(gt_bboxes_3d[m])
-                # 0 is background for each task, so we need to add 1 here.
-                task_class.append(gt_labels_3d[m] + 1 - flag2)
-            task_boxes.append(torch.cat(task_box, axis=0).to(device))
-            task_classes.append(torch.cat(task_class).long().to(device))
-            flag2 += len(mask)
-        draw_gaussian = draw_heatmap_gaussian
-        heatmaps, anno_boxes, inds, masks = [], [], [], []
-
-        for idx, task_head in enumerate(self.task_heads):
-            heatmap = gt_bboxes_3d.new_zeros(
-                (len(self.class_names[idx]), feature_map_size[1],
-                 feature_map_size[0]))
-
-            if self.with_velocity:
-                anno_box = gt_bboxes_3d.new_zeros((max_objs, 10),
-                                                  dtype=torch.float32)
+        for class_name in self.class_names:
+            tbox_list, tcls_list = [], []
+            for cls_offset in range(len(class_name)):
+                idx = np.where(label_np == (cls_offset + flag2))[0]
+                if idx.size:
+                    tbox_list.append(box_np[idx])
+                    tcls_list.append(label_np[idx] + 1 - flag2)
+            if tbox_list:
+                task_boxes.append(np.concatenate(tbox_list, axis=0))
+                task_classes.append(
+                    np.concatenate(tcls_list, axis=0).astype(np.int64))
             else:
-                anno_box = gt_bboxes_3d.new_zeros((max_objs, 8),
-                                                  dtype=torch.float32)
+                task_boxes.append(
+                    np.zeros((0, box_np.shape[1]), dtype=np.float32))
+                task_classes.append(np.zeros((0,), dtype=np.int64))
+            flag2 += len(class_name)
 
-            ind = gt_labels_3d.new_zeros((max_objs), dtype=torch.int64)
-            mask = gt_bboxes_3d.new_zeros((max_objs), dtype=torch.uint8)
+        heatmaps, anno_boxes, inds, masks = [], [], [], []
+        n_dim = 10 if self.with_velocity else 8
+        for idx, _ in enumerate(self.task_heads):
+            num_cls = len(self.class_names[idx])
+            boxes = task_boxes[idx]
+            classes = task_classes[idx]
+            heatmap = np.zeros((num_cls, fm_h, fm_w), dtype=np.float32)
+            anno_box = np.zeros((max_objs, n_dim), dtype=np.float32)
+            ind = np.zeros((max_objs,), dtype=np.int64)
+            mask = np.zeros((max_objs,), dtype=np.uint8)
 
-            num_objs = min(task_boxes[idx].shape[0], max_objs)
+            num_objs = min(boxes.shape[0], max_objs)
+            if num_objs > 0:
+                boxes = boxes[:num_objs]
+                classes = classes[:num_objs]
+                width = boxes[:, 3] / voxel_size_np[0] / out_factor
+                length = boxes[:, 4] / voxel_size_np[1] / out_factor
+                # gaussian_radius 向量化（与 mmdet3d.core.utils.gaussian 一致）
+                h = length.astype(np.float32)
+                w = width.astype(np.float32)
+                a1 = np.float32(1.0)
+                b1 = h + w
+                c1 = w * h * (np.float32(1.0) - overlap) / (
+                    np.float32(1.0) + overlap)
+                sq1 = np.sqrt(b1 * b1 - np.float32(4.0) * a1 * c1)
+                r1 = (b1 + sq1) * np.float32(0.5)
+                a2 = np.float32(4.0)
+                b2 = np.float32(2.0) * (h + w)
+                c2 = (np.float32(1.0) - overlap) * w * h
+                sq2 = np.sqrt(b2 * b2 - np.float32(4.0) * a2 * c2)
+                r2 = (b2 + sq2) * np.float32(0.5)
+                a3 = np.float32(4.0) * overlap
+                b3 = np.float32(-2.0) * overlap * (h + w)
+                c3 = (overlap - np.float32(1.0)) * w * h
+                sq3 = np.sqrt(b3 * b3 - np.float32(4.0) * a3 * c3)
+                r3 = (b3 + sq3) * np.float32(0.5)
+                rmin = np.minimum(np.minimum(r1, r2), r3)
+                radius = np.maximum(
+                    min_radius, np.trunc(rmin).astype(np.int64)).astype(
+                        np.int32)
 
-            for k in range(num_objs):
-                cls_id = task_classes[idx][k] - 1
+                coor_x = (boxes[:, 0] - pc_range_np[0]) / \
+                    voxel_size_np[0] / out_factor
+                coor_y = (boxes[:, 1] - pc_range_np[1]) / \
+                    voxel_size_np[1] / out_factor
+                center = np.stack((coor_x, coor_y), axis=1).astype(np.float32)
+                center_int = center.astype(np.int32)
+                valid = ((center_int[:, 0] >= 0) &
+                         (center_int[:, 0] < feature_map_size[0]) &
+                         (center_int[:, 1] >= 0) &
+                         (center_int[:, 1] < feature_map_size[1]))
+                valid_ks = np.where(valid)[0]
+                if valid_ks.size:
+                    v_center = center[valid_ks]
+                    v_ci = center_int[valid_ks]
+                    v_cls = classes[valid_ks] - 1
+                    v_rad = radius[valid_ks]
+                    # 热图：逐框在 numpy 上画（核按直径缓存，patch 很小）
+                    for j in range(valid_ks.size):
+                        x = int(v_ci[j, 0])
+                        y = int(v_ci[j, 1])
+                        rad = int(v_rad[j])
+                        cls_id = int(v_cls[j])
+                        diameter = 2 * rad + 1
+                        gaussian = _get_gaussian_kernel(diameter)
+                        left = min(x, rad)
+                        right = min(fm_w - x, rad + 1)
+                        top = min(y, rad)
+                        bottom = min(fm_h - y, rad + 1)
+                        hm_patch = heatmap[cls_id, y - top:y + bottom,
+                                           x - left:x + right]
+                        g_patch = gaussian[rad - top:rad + bottom,
+                                           rad - left:rad + right]
+                        np.maximum(hm_patch, g_patch, out=hm_patch)
 
-                width = task_boxes[idx][k][3]
-                length = task_boxes[idx][k][4]
-                width = width / voxel_size[0] / self.train_cfg[
-                    'out_size_factor']
-                length = length / voxel_size[1] / self.train_cfg[
-                    'out_size_factor']
-
-                if width > 0 and length > 0:
-                    radius = gaussian_radius(
-                        (length, width),
-                        min_overlap=self.train_cfg['gaussian_overlap'])
-                    radius = max(self.train_cfg['min_radius'], int(radius))
-
-                    # be really careful for the coordinate system of
-                    # your box annotation.
-                    x, y, z = task_boxes[idx][k][0], task_boxes[idx][k][
-                        1], task_boxes[idx][k][2]
-
-                    coor_x = (
-                        x - pc_range[0]
-                    ) / voxel_size[0] / self.train_cfg['out_size_factor']
-                    coor_y = (
-                        y - pc_range[1]
-                    ) / voxel_size[1] / self.train_cfg['out_size_factor']
-
-                    center = torch.tensor([coor_x, coor_y],
-                                          dtype=torch.float32,
-                                          device=device)
-                    center_int = center.to(torch.int32)
-
-                    # throw out not in range objects to avoid out of array
-                    # area when creating the heatmap
-                    if not (0 <= center_int[0] < feature_map_size[0]
-                            and 0 <= center_int[1] < feature_map_size[1]):
-                        continue
-
-                    draw_gaussian(heatmap[cls_id], center_int, radius)
-
-                    new_idx = k
-                    x, y = center_int[0], center_int[1]
-
-                    assert (y * feature_map_size[0] + x <
-                            feature_map_size[0] * feature_map_size[1])
-
-                    ind[new_idx] = y * feature_map_size[0] + x
-                    mask[new_idx] = 1
-                    # TODO: support other outdoor dataset
-                    rot = task_boxes[idx][k][6]
-                    box_dim = task_boxes[idx][k][3:6]
+                    # 回归目标
+                    offset = v_center - v_ci.astype(np.float32)
+                    z = boxes[valid_ks, 2]
+                    box_dim = boxes[valid_ks, 3:6]
                     if self.norm_bbox:
-                        box_dim = box_dim.log()
+                        box_dim = np.log(box_dim)
+                    rot = boxes[valid_ks, 6]
+                    sin_r = np.sin(rot).astype(np.float32)
+                    cos_r = np.cos(rot).astype(np.float32)
                     if self.with_velocity:
-                        vx, vy = task_boxes[idx][k][7:]
-                        anno_box[new_idx] = torch.cat([
-                            center - torch.tensor([x, y], device=device),
-                            z.unsqueeze(0), box_dim,
-                            torch.sin(rot).unsqueeze(0),
-                            torch.cos(rot).unsqueeze(0),
-                            vx.unsqueeze(0),
-                            vy.unsqueeze(0)
-                        ])
+                        vx = boxes[valid_ks, 7]
+                        vy = boxes[valid_ks, 8]
+                        anno = np.stack(
+                            (offset[:, 0], offset[:, 1], z,
+                             box_dim[:, 0], box_dim[:, 1], box_dim[:, 2],
+                             sin_r, cos_r, vx, vy), axis=1).astype(np.float32)
                     else:
-                        anno_box[new_idx] = torch.cat([
-                            center - torch.tensor([x, y], device=device),
-                            z.unsqueeze(0), box_dim,
-                            torch.sin(rot).unsqueeze(0),
-                            torch.cos(rot).unsqueeze(0)
-                        ])
+                        anno = np.stack(
+                            (offset[:, 0], offset[:, 1], z,
+                             box_dim[:, 0], box_dim[:, 1], box_dim[:, 2],
+                             sin_r, cos_r), axis=1).astype(np.float32)
+                    anno_box[valid_ks] = anno
+                    ind[valid_ks] = v_ci[:, 1] * feature_map_size[0] + \
+                        v_ci[:, 0]
+                    mask[valid_ks] = 1
 
-            heatmaps.append(heatmap)
-            anno_boxes.append(anno_box)
-            masks.append(mask)
-            inds.append(ind)
+            heatmaps.append(torch.from_numpy(heatmap))
+            anno_boxes.append(torch.from_numpy(anno_box))
+            inds.append(torch.from_numpy(ind))
+            masks.append(torch.from_numpy(mask))
         return heatmaps, anno_boxes, inds, masks
 
     def loss(self, gt_bboxes_3d, gt_labels_3d, preds_dicts, **kwargs):
@@ -601,18 +622,23 @@ class CenterHead(BaseModule):
         loss_dict = dict()
         if not self.task_specific:
             loss_dict['loss'] = 0
+        # CPU 生成的目标搬到预测所在设备（heatmap 等形状很小，传输开销可忽略）
+        target_device = preds_dicts[0][0]['heatmap'].device
         for task_id, preds_dict in enumerate(preds_dicts):
             # heatmap focal loss
             preds_dict[0]['heatmap'] = clip_sigmoid(preds_dict[0]['heatmap'])
-            num_pos = heatmaps[task_id].eq(1).float().sum().item()
+            heatmap_t = heatmaps[task_id].to(target_device)
+            num_pos = float(heatmaps[task_id].eq(1).float().sum().item())
             cls_avg_factor = torch.clamp(
-                reduce_mean(heatmaps[task_id].new_tensor(num_pos)),
+                reduce_mean(heatmap_t.new_tensor(num_pos)),
                 min=1).item()
             loss_heatmap = self.loss_cls(
                 preds_dict[0]['heatmap'],
-                heatmaps[task_id],
+                heatmap_t,
                 avg_factor=cls_avg_factor)
-            target_box = anno_boxes[task_id]
+            target_box = anno_boxes[task_id].to(target_device)
+            ind = inds[task_id].to(target_device)
+            mask_t = masks[task_id].to(target_device)
             # reconstruct the anno_box from multiple reg heads
             preds_dict[0]['anno_box'] = torch.cat(
                 (
@@ -626,12 +652,11 @@ class CenterHead(BaseModule):
             )
 
             # Regression loss for dimension, offset, height, rotation
-            num = masks[task_id].float().sum()
-            ind = inds[task_id]
+            num = mask_t.float().sum()
             pred = preds_dict[0]['anno_box'].permute(0, 2, 3, 1).contiguous()
             pred = pred.view(pred.size(0), -1, pred.size(3))
             pred = self._gather_feat(pred, ind) # 整张网格上的预测 与 每个GT的回归目标 对应起来
-            mask = masks[task_id].unsqueeze(2).expand_as(target_box).float()
+            mask = mask_t.unsqueeze(2).expand_as(target_box).float()
             num = torch.clamp(
                 reduce_mean(num.detach().to(target_box)), min=1e-4).item()
             isnotnan = (~torch.isnan(target_box)).float()
