@@ -3,10 +3,12 @@
 
 合并后的模型（configs/ep1）包含：
   * 一份共享主干（EfficientNet-B0-HZ + CustomFPN + LSS view transformer +
-    BEV encoder），权重来自 ``--trunk-source`` 指定的 ONNX（默认 flashocc，
-    与 flashocc_opt 的几何一致）；
-  * BEVDet CenterHead（``pts_bbox_head``）权重来自 BEVDet ONNX；
-  * FlashOCC ``occ_head`` 权重来自 FlashOCC ONNX。
+    BEV encoder），现在使用 BEVDet 全范围几何（x/y ±51.2m、0.8m 网格、
+    depth 59 bins），所以默认 ``--trunk-source bevdet``：共享主干 +
+    BEVDet CenterHead（``pts_bbox_head``）全部来自 BEVDet ONNX，
+    FlashOCC ``occ_head`` 权重仍来自 FlashOCC ONNX；
+  * 旧的 FlashOcc 近场几何（±25.6m/0.4m/44 depth bins）下可选
+    ``--trunk-source flashocc``。
 
 所有模块都是无 BN（Conv + bias）结构，与 ONNX 图一一对齐，因此可直接加载
 已折叠 BN 的 ONNX 权重。输出为标准 mmcv checkpoint，训练配置里用
@@ -212,8 +214,9 @@ def main():
     parser.add_argument(
         '--trunk-source',
         choices=['flashocc', 'bevdet'],
-        default='flashocc',
-        help='共享主干权重取自哪个 ONNX')
+        default='bevdet',
+        help='共享主干权重取自哪个 ONNX（新全范围几何用 bevdet，'
+             '检测分支与 BEVDet ONNX 对齐）')
     parser.add_argument('--out', default='ckpts/ep1_onnx_init.pth')
     args = parser.parse_args()
 
@@ -261,9 +264,26 @@ def main():
             loaded_keys.add(n + '.weight')
             loaded_keys.add(n + '.bias')
     else:
-        raise NotImplementedError(
-            'flashocc 几何下不支持 trunk-source=bevdet '
-            '(depth_net 通道数不匹配)')
+        # 新全范围几何（±51.2m / 0.8m / depth 59）：
+        # 共享主干 + 检测头全部取自 BEVDet ONNX（depth_net 123 通道匹配），
+        # occ 头取自 FlashOCC ONNX
+        bevdet_allowed = tuple(SHARED_PREFIXES + (DET_PREFIX,))
+        loaded, _ = load_conv_weights(
+            model, conv_order_bevdet, sources['bevdet'], bevdet_allowed)
+        print(f"bevdet (shared trunk + det head): loaded {len(loaded)} convs")
+        for n in loaded:
+            loaded_keys.add(n + '.weight')
+            loaded_keys.add(n + '.bias')
+        occ_loaded, _ = load_conv_weights(
+            model, conv_order_flashocc, sources['flashocc'], (OCC_PREFIX,))
+        print(f"flashocc (occ head): loaded {len(occ_loaded)} convs")
+        for n in occ_loaded:
+            loaded_keys.add(n + '.weight')
+            loaded_keys.add(n + '.bias')
+        load_occ_predicter(model, sources['flashocc'])
+        for lid in (0, 2):
+            loaded_keys.add(f'occ_head.predicter.{lid}.weight')
+            loaded_keys.add(f'occ_head.predicter.{lid}.bias')
     # 自检：所有参数都必须被 ONNX 权重覆盖
     sd = model.state_dict()
     missing = [k for k in sd if k not in loaded_keys]

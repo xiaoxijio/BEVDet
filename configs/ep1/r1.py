@@ -10,18 +10,22 @@ depth/feat 再相乘，并在转置后的 (C, N_kept) 布局上沿最后一维 c
 把两个优化后的 ONNX 模型合并为一个网络：
   * bevdet-efficientnetHz-cbgs-relu6.onnx  （检测头 + 检测几何/数据设置）
   * flashocc_opt.onnx                      （占用头 + 共享主干）
-单输入 [B*6, 3, 256, 704] 图像，两个输出：det（6 个特征图）和
-occ（128x128x16，18 类）。
+单输入 [B*6, 3, 256, 704] 图像，两个输出：det（6 个特征图，覆盖 ±51.2m
+全范围）和 occ（128x128x16，18 类，覆盖中心 ±25.6m、0.4m 网格）。
 
 说明：
   * 共享主干（EfficientNetB0HZ + CustomFPN + LSS view transformer +
-    BEV encoder）与 flashocc_opt.onnx 数学等价：
-    x/y [-25.6, 25.6] @ 0.4m（128x128），depth [1, 45]（44 个 bin），
-    BEV 特征 128 通道。
+    BEV encoder）与 bevdet-efficientnetHz-cbgs-relu6.onnx 数学等价：
+    x/y [-51.2, 51.2] @ 0.8m（128x128），z [-5, 3]，depth [1, 60]（59 个 bin），
+    BEV 特征 128 通道；这样检测分支可以直接使用 BEVDet ONNX 的
+    主干 + 检测头权重，恢复全范围检测 mAP。
   * 所有模块都是无 BN（Conv + bias）结构，可直接加载 ONNX 中已折叠 BN 的
     权重，同时保证训练图与部署图一致。
-  * 检测头/bbox coder 适配到同一套 0.4m 近场网格
-    （out_size_factor=4，voxel_size=[0.1, 0.1]，pc_range [-25.6, 25.6]）。
+  * 检测头/bbox coder 使用全范围 0.8m 网格
+    （out_size_factor=8，voxel_size=[0.1, 0.1]，pc_range [-51.2, 51.2]）。
+  * 占用分支从共享 BEV 特征中心裁 ±25.6m（64x64@0.8m）并双线性上采样到
+    128x128 后送入 occ_head；occ 头权重来自 flashocc_opt.onnx，occ GT 仍为
+    中心裁剪的 128x128@0.4m（LoadOccGTFromFile(crop_size=128)）。
   * 使用 CBGS 类别均衡采样；关闭 BDA 旋转/缩放增广，因为占用 GT 只能跟随翻转。
   * 不启用 LiDAR depth 监督（与两个 ONNX 权重的训练方式一致）。
   * 初始化权重生成方式：
@@ -32,7 +36,7 @@ occ（128x128x16，18 类）。
 """
 _base_ = ['../_base_/default_runtime.py']
 
-point_cloud_range = [-25.6, -25.6, -5.0, 25.6, 25.6, 3.0]
+point_cloud_range = [-51.2, -51.2, -5.0, 51.2, 51.2, 3.0]
 # nuScenes 检测通常使用 10 个类别
 class_names = [
     'car', 'truck', 'construction_vehicle', 'bus', 'trailer', 'barrier',
@@ -57,17 +61,21 @@ data_config = {
     'resize_test': 0.00,
 }
 
-# 共享 BEV 几何：与 flashocc-r50-M0-opt.py / flashocc_opt.onnx 完全一致
+# 共享 BEV 几何：与 bevdet-efficientnetHz-cbgs-relu6.onnx / 官方 BEVDet 一致
+# x/y ±51.2m，128x128 网格（0.8m/格），depth 59 bins；检测全范围 ±51.2m。
+# 占用分支在 forward 中从共享 BEV 特征中心裁 ±25.6m（64x64@0.8m），
+# 再双线性上采样到 128x128 送入 occ_head，对应原有 128x128@0.4m 的 occ GT。
 grid_config = {
-    'x': [-25.6, 25.6, 0.4],       # 128 个网格
-    'y': [-25.6, 25.6, 0.4],       # 128 个网格
-    'z': [-1.0, 5.4, 6.4],         # 高度范围 6.4m
-    'depth': [1.0, 45.0, 1.0],     # 44 个深度 bin
+    'x': [-51.2, 51.2, 0.8],       # 128 个网格，0.8m/格
+    'y': [-51.2, 51.2, 0.8],       # 128 个网格，0.8m/格
+    'z': [-5.0, 3.0, 8.0],         # 高度范围 8m（Z=1）
+    'depth': [1.0, 60.0, 1.0],     # 59 个深度 bin（与 BEVDet ONNX 一致）
 }
 
-# 检测 bbox coder：out_size_factor * voxel_size = 每个特征格 0.4m
+# 检测 bbox coder：out_size_factor * voxel_size = 每个特征格 0.8m
+# 1024 * 0.1 = 102.4m 网格 -> 1024 / 8 = 128 输出特征图
 voxel_size = [0.1, 0.1, 0.2]
-out_size_factor = 4
+out_size_factor = 8
 
 numC_Trans = 64
 
@@ -119,7 +127,7 @@ model = dict(
         bbox_coder=dict(
             type='CenterPointBBoxCoder',
             pc_range=point_cloud_range[:2],
-            post_center_range=[-30.0, -30.0, -10.0, 30.0, 30.0, 10.0],
+            post_center_range=[-61.2, -61.2, -10.0, 61.2, 61.2, 10.0],
             max_num=500,
             score_threshold=0.1,
             out_size_factor=out_size_factor,
@@ -150,11 +158,16 @@ model = dict(
             loss_weight=1.0),
     ),
     occ_loss_weight=1.0,
+    # 占用分支的 BEV 输入处理：从 128x128（±51.2m, 0.8m）中心裁出 64x64
+    # （±25.6m, 0.8m），再双线性上采样到 128x128（0.4m 输出网格）送入 occ_head；
+    # GT 仍使用 LoadOccGTFromFile(crop_size=128) 的 128x128@0.4m 标签。
+    occ_bev_crop_size=64,
+    occ_bev_resize_size=128,
     # 模型训练和测试配置
     train_cfg=dict(
         pts=dict(
             point_cloud_range=point_cloud_range,
-            grid_size=[512, 512, 40],
+            grid_size=[1024, 1024, 40],
             voxel_size=voxel_size,
             out_size_factor=out_size_factor,
             dense_reg=1,
@@ -165,7 +178,7 @@ model = dict(
     test_cfg=dict(
         pts=dict(
             pc_range=point_cloud_range[:2],
-            post_center_limit_range=[-30.0, -30.0, -10.0, 30.0, 30.0, 10.0],
+            post_center_limit_range=[-61.2, -61.2, -10.0, 61.2, 61.2, 10.0],
             max_per_img=500,
             max_pool_nms=False,
             min_radius=[4, 12, 10, 1, 0.85, 0.175],

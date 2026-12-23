@@ -10,11 +10,12 @@ neck out_channels 320），不能直接 strict 加载基础权重。本工具按
   * 形状扩大（如 r6 的 out_channels 256->320、depth_net 输入 256->320）：
     把基础权重嵌入新张量的起始区域，其余位置补 0，使初始 forward 与 r1
     完全等价（多出的通道初始恒为 0）；
-  * r2 BiFPN 节点卷积：复制基础模型 ``img_neck.fpn_convs.0`` 的 3x3 权重
-    （权重 x2、bias 不变，补偿 fast normalized fusion 初始 0.5 权重），使
-    BiFPN 初始行为接近原 CustomFPN；
-  * 新增的零初始化残差分支（adapter / lateral 残差 / depth 残差）：保持
-    构造时的 0 初始化（即初始为恒等映射），脚本会做自检。
+  * r2 残差 BiFPN：基础 CustomFPN 主路径的 ``lateral_convs`` /
+    ``fpn_convs.0.conv`` 与基础权重同名同形状，直接复制；BiFPN 双向融合
+    分支的节点卷积保持构造时的默认初始化，残差投影 ``out_proj`` 为零初始化
+    （因此初始 forward 与 r1 完全一致）；
+  * 新增的零初始化残差分支（adapter / lateral 残差 / depth 残差 / BiFPN
+    out_proj）：保持构造时的 0 初始化（即初始为恒等映射），脚本会做自检。
 
 用法：
     python tools/build_ep1_variant_ckpt.py configs/ep1/r2.py \
@@ -35,6 +36,7 @@ ZERO_INIT_PREFIXES = (
     'occ_adapter.',
     'img_view_transformer.depth_pre.',
     'img_neck.lateral_res_convs.',
+    'img_neck.out_proj.',
 )
 
 
@@ -60,9 +62,6 @@ def build_variant_state(cfg, base_state):
     new_state = {}
     copied, embedded, special, missing = [], [], [], []
 
-    base_fpn_w = base_state.get('img_neck.fpn_convs.0.conv.weight')
-    base_fpn_b = base_state.get('img_neck.fpn_convs.0.conv.bias')
-
     for k, v in target.items():
         if k in base_state:
             bv = base_state[k]
@@ -77,22 +76,6 @@ def build_variant_state(cfg, base_state):
                         f'variant {tuple(v.shape)}')
                 new_state[k] = emb
                 embedded.append((k, tuple(bv.shape), tuple(v.shape)))
-        elif (k.startswith('img_neck.node_convs.')
-              and (k.endswith('.conv.weight') or k.endswith('.conv.bias'))):
-            # r2 BiFPN：节点 3x3 卷积用原 CustomFPN 的 fpn_conv 权重初始化。
-            # fast normalized fusion 初始为 w=[1,1] -> 每个分支权重 0.5，
-            # 因此把卷积权重放大 2 倍，bias 保持不变，使初始输出尺度与
-            # 原 fpn_conv 一致。
-            src = base_fpn_w if k.endswith('.conv.weight') else base_fpn_b
-            if src is None or tuple(src.shape) != tuple(v.shape):
-                raise RuntimeError(
-                    f'BiFPN 节点参数 {k} 无法从基础 fpn_conv 初始化: '
-                    f'shape {tuple(v.shape)}')
-            if k.endswith('.conv.weight'):
-                new_state[k] = (src * 2.0).clone()
-            else:
-                new_state[k] = src.clone()
-            special.append(k)
         else:
             # 新增模块：保持构建时的初始化
             new_state[k] = v.clone()

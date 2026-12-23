@@ -7,6 +7,7 @@
 两个 ONNX 合并后的网络。
 """
 import torch
+import torch.nn.functional as F
 
 from mmdet.models import DETECTORS
 from .. import builder
@@ -22,6 +23,8 @@ class BEVDetDetOcc(BEVDet):
                  det_adapter=None,
                  occ_adapter=None,
                  depth_loss_weight=0.0,
+                 occ_bev_crop_size=0,
+                 occ_bev_resize_size=0,
                  **kwargs):
         """
         参数：
@@ -33,6 +36,11 @@ class BEVDetDetOcc(BEVDet):
                 （TaskResidualAdapter，r3 使用）；为 None 时不加。
             depth_loss_weight (float): LiDAR 深度监督 loss 权重（r7 使用）；
                 0 表示不启用深度监督（r1-r6 默认行为）。
+            occ_bev_crop_size (int): 占用分支输入的中心裁剪尺寸（全范围共享
+                BEV 为 128x128@±51.2m，occ 取中心 64x64 即 ±25.6m）；0 表示
+                不裁剪（旧 ±25.6m 配置）。
+            occ_bev_resize_size (int): 裁剪后双线性上采样到的边长（默认 128，
+                对应 occ 头与 128x128@0.4m 的 occ GT）；0 表示不缩放。
         """
         super(BEVDetDetOcc, self).__init__(**kwargs)
         self.occ_head = builder.build_head(occ_head) \
@@ -43,6 +51,8 @@ class BEVDetDetOcc(BEVDet):
         self.occ_adapter = builder.build_neck(occ_adapter) \
             if occ_adapter is not None else None
         self.depth_loss_weight = depth_loss_weight
+        self.occ_bev_crop_size = occ_bev_crop_size
+        self.occ_bev_resize_size = occ_bev_resize_size
 
     def _det_feats(self, img_feats):
         """检测分支输入：可选先经过 det 残差 adapter。"""
@@ -51,8 +61,25 @@ class BEVDetDetOcc(BEVDet):
         return [self.det_adapter(feat) for feat in img_feats]
 
     def _occ_feat(self, img_feats):
-        """占用分支输入：可选先经过 occ 残差 adapter。"""
+        """占用分支输入：中心裁剪到 ±25.6m、上采样回 occ 头分辨率，再过 adapter。"""
         bev_feat = img_feats[0]
+        crop_size = int(self.occ_bev_crop_size or 0)
+        if crop_size > 0:
+            h, w = bev_feat.shape[-2:]
+            if h != crop_size or w != crop_size:
+                top = (h - crop_size) // 2
+                left = (w - crop_size) // 2
+                bev_feat = bev_feat[:, :, top:top + crop_size,
+                                    left:left + crop_size]
+        resize_size = int(self.occ_bev_resize_size or 0)
+        if resize_size > 0 and tuple(bev_feat.shape[-2:]) != (
+                resize_size, resize_size):
+            # 标准 bilinear 上采样（align_corners=False 与 ONNX Resize 对齐）
+            bev_feat = F.interpolate(
+                bev_feat,
+                size=(resize_size, resize_size),
+                mode='bilinear',
+                align_corners=False)
         if self.occ_adapter is not None:
             bev_feat = self.occ_adapter(bev_feat)
         return bev_feat

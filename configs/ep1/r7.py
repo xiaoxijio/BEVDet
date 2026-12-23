@@ -5,7 +5,7 @@
   * 模型增加 ``depth_loss_weight=1.0``，在 forward_train 中对
     LSSViewTransformerOnnx 的 depth softmax 输出（[B*6, 44, 16, 44]）与
     LiDAR 投影深度图做 BCE 监督（复用 BEVDepth 的 get_downsampled_gt_depth /
-    get_depth_loss 逻辑，按 grid_config 的 44 个深度 bin 生成 one-hot 目标）；
+    get_depth_loss 逻辑，按 grid_config 的 59 个深度 bin 生成 one-hot 目标）；
   * train_pipeline 在 BEVAug 之后增加 LoadPointsFromFile + PointToMultiViewDepth
     （downsample=1，按 grid_config 深度范围投影），Collect3D 增加 'gt_depth'；
   * 网络结构、CBGS、损失（det + occ）与 r1 完全一致；默认从 r1 训练完成后
@@ -19,7 +19,7 @@ _base_ = ['./r1.py']
 
 # 以下变量用于覆盖 train_pipeline（mmcv 1.7 子配置无法直接引用父配置变量，
 # 数值与 r1.py 完全保持一致）
-point_cloud_range = [-25.6, -25.6, -5.0, 25.6, 25.6, 3.0]
+point_cloud_range = [-51.2, -51.2, -5.0, 51.2, 51.2, 3.0]
 class_names = [
     'car', 'truck', 'construction_vehicle', 'bus', 'trailer', 'barrier',
     'motorcycle', 'bicycle', 'pedestrian', 'traffic_cone'
@@ -39,10 +39,10 @@ data_config = {
     'resize_test': 0.00,
 }
 grid_config = {
-    'x': [-25.6, 25.6, 0.4],
-    'y': [-25.6, 25.6, 0.4],
-    'z': [-1.0, 5.4, 6.4],
-    'depth': [1.0, 45.0, 1.0],
+    'x': [-51.2, 51.2, 0.8],
+    'y': [-51.2, 51.2, 0.8],
+    'z': [-5.0, 3.0, 8.0],
+    'depth': [1.0, 60.0, 1.0],
 }
 bda_aug_conf = dict(
     rot_lim=(-0.0, 0.0),

@@ -14,7 +14,7 @@
 | 文件 | 说明 |
 | --- | --- |
 | `r1.py` | 基线：`LSSViewTransformerOnnx` + PyTorch 标准算子 pooling（与 ONNX 一致：Gather→Mul→CumSum→Gather→Sub/Concat→ScatterND），与部署/导出对齐、编译友好 |
-| `r2.py` | 图像 neck 换 `BiFPNNeck`（两级 P4/P5 加权双向融合） |
+| `r2.py` | 图像 neck 换残差式 `BiFPNNeck`（保留原 FPN 主路径 + 零初始化 BiFPN 双向融合分支） |
 | `r3.py` | det / occ 分支各加 1 个轻量 3×3 Conv 残差 adapter |
 | `r4.py` | view transformer `depth_net` 前加 3×3 Conv(256→256) 残差块 |
 | `r5.py` | 图像 neck 的 lateral 1×1 后加 3×3 Conv 残差 |
@@ -70,17 +70,33 @@
 | depth bins | 59 (`[1, 60, 1]`, depth_net 123 通道) | 44 (`[1, 45, 1]`, depth_net 108 通道) |
 | 任务头 | CenterHead(10 类) | BEVOCCHead2D(18 类 × Dz=16) |
 
-合并后只能共享一套几何和一份主干权重，本配置选择 **FlashOcc-opt 几何 + 主干**：
+**当前配置（2026-12-23 起）选择 BEVDet 全范围几何 + 主干**，以恢复官方
+全范围检测 mAP（官方 BEVDet 优化模型固定外参 mAP 0.3039 / NDS 0.3877）：
 
-- 共享主干（`img_backbone` / `img_neck` / `img_view_transformer` / `img_bev_encoder_backbone` /
-  `img_bev_encoder_neck`）权重取自 `flashocc_opt.onnx`；
-- `pts_bbox_head`（CenterHead）权重取自 `bevdet-efficientnetHz-cbgs-relu6.onnx`；
-- `occ_head`（BEVOCCHead2D）权重取自 `flashocc_opt.onnx`；
-- 检测头的 bbox coder / train_cfg / test_cfg 相应适配到 0.4m 近场网格：
-  - `point_cloud_range = [-25.6, -25.6, -5, 25.6, 25.6, 3]`
-  - `out_size_factor = 4`，`voxel_size = [0.1, 0.1, 0.2]`（4 × 0.1 = 0.4m/格）
-  - `train_cfg.grid_size = [512, 512, 40]`，输出特征图 512/4 = 128×128
-  - 检测只覆盖 ±25.6m 近场（`ObjectRangeFilter` 也过滤该范围外的 GT）。
+- 共享主干（`img_backbone` / `img_neck` / `img_view_transformer` /
+  `img_bev_encoder_backbone` / `img_bev_encoder_neck`）和
+  `pts_bbox_head`（CenterHead）权重全部取自 `bevdet-efficientnetHz-cbgs-relu6.onnx`；
+- `occ_head`（BEVOCCHead2D）权重仍取自 `flashocc_opt.onnx`；
+- 几何：
+  - `point_cloud_range = [-51.2, -51.2, -5, 51.2, 51.2, 3]`
+  - `grid_config`: x/y `[-51.2, 51.2, 0.8]`（128×128，0.8m/格），
+    z `[-5, 3, 8]`，depth `[1, 60, 1]`（59 bins，depth_net 123 通道）
+  - `out_size_factor = 8`，`voxel_size = [0.1, 0.1, 0.2]`（8 × 0.1 = 0.8m/格）
+  - `train_cfg.grid_size = [1024, 1024, 40]`，输出特征图 1024/8 = 128×128
+  - `post_center_range = [-61.2, -61.2, -10, 61.2, 61.2, 10]`
+- 占用分支：从共享 128×128（±51.2m@0.8m）BEV 特征**中心裁剪 64×64**
+  （±25.6m@0.8m），再双线性上采样（`align_corners=False`）到 128×128 送入
+  `occ_head`；occ GT 仍用 `LoadOccGTFromFile(crop_size=128)` 的
+  128×128@0.4m 中心裁剪标签（配置项
+  `model.occ_bev_crop_size=64`、`model.occ_bev_resize_size=128`）。
+- 为什么用 128×128@0.8m 而不是 0.4m：
+  - ±51.2m 若用 0.4m 需要 256×256 网格，BEV encoder/neck/det head 计算量
+    和显存变为 4 倍，训练 batch16 易 OOM、NPU 延迟也显著增加；
+  - 128×128@0.8m 与官方 BEVDet ONNX 几何完全一致（可直接加载整个检测分支
+    的权重），BEV encoder/neck/head 计算量与之前 128×128 配置相同；
+  - 代价是 occ 输入的有效空间分辨率由 0.4m 变为 0.8m（上采样只恢复网格
+    尺寸，不恢复丢失细节），occ mIoU 需要微调验证；若后续 occ mIoU 下降
+    不可接受，再考虑 256×256@0.4m 或双分支方案。
 
 ## 2. 与 ONNX 的对齐方式 & 编译友好改动
 
@@ -97,7 +113,7 @@ ONNX 导出时 BN 已折叠进前一层 Conv 的 `W' = W·γ/√(var+ε)`、`b' 
    - `in_channels=[112, 1280]`，`upsample_cfg=dict(mode='bilinear', align_corners=False)`
    - 与 ONNX 中的 `Resize`（`pytorch_half_pixel`）一致。
 3. `LSSViewTransformerOnnx`（新增 `mmdet3d/models/necks/view_transformer_onnx.py`）
-   - 继承 `LSSViewTransformer`，`depth_net` 为 1×1 Conv(256→44+64=108, bias=True)；
+   - 继承 `LSSViewTransformer`，`depth_net` 为 1×1 Conv(256→59+64=123, bias=True)；
    - 重写 `voxel_pooling_v2`：用 PyTorch 标准算子复现 ONNX 的
      `Gather → Mul → CumSum → Gather → Sub/Concat(组内差分) → ScatterND`
      流程，不再依赖自定义 CUDA 算子 `bev_pool_v2`，训练图与导出图一致（r1.py）；
@@ -121,7 +137,9 @@ ONNX 导出时 BN 已折叠进前一层 Conv 的 `W' = W·γ/√(var+ε)`、`b' 
 8. `BEVDetDetOcc`（新增 `mmdet3d/models/detectors/bevdet_det_occ.py`）
    - 继承 `BEVDet`，只多一个 `occ_head`；
    - 训练时共享一次 `extract_feat`，同时计算 `pts_bbox_head` 检测 loss 和 `occ_head` 占用 loss
-     （`occ_loss_weight=1.0` 可调）。
+     （`occ_loss_weight=1.0` 可调）；
+   - `_occ_feat` 支持 `occ_bev_crop_size=64` 中心裁剪 + `occ_bev_resize_size=128`
+     双线性上采样，再送入 `occ_head`（检测分支使用完整 128×128 全范围特征）。
 9. `LoadOccGTFromFile`（修改 `mmdet3d/datasets/pipelines/loading.py`，仅新增可选 `crop_size`）
    - 本配置使用 `crop_size=128`，把现有 200×200 的 gts（±40m，0.4m）中心裁剪为
      `[36:164]` → 128×128（±25.6m，0.4m），等价于 SDK 的 `generate_gts_128x128.py`/`gts_opt`。
@@ -153,8 +171,13 @@ ONNX 导出时 BN 已折叠进前一层 Conv 的 `W' = W·γ/√(var+ε)`、`b' 
 #    data/nuscenes/bevdetv3-nuscenes_infos_train.pkl / _val.pkl
 #    每条 info 的 occ_path 指向 data/nuscenes/gts/<scene>/<token>
 
-# 1) 从两个 ONNX 生成初始化权重（默认读取 LQ560 SDK samples 下的两个模型）
+# 1) 从两个 ONNX 生成初始化权重
+#    当前新几何：共享主干+检测头取自 BEVDet ONNX，occ 头取自 FlashOCC ONNX
+#    （--trunk-source 默认已改为 bevdet；服务器 ONNX 已放在 ckpts/onnx/ 下）
 python tools/build_onnx_init_ckpt.py configs/ep1/r1.py \
+    --trunk-source bevdet \
+    --bevdet-onnx ckpts/onnx/bevdet-efficientnetHz-cbgs-relu6.onnx \
+    --flashocc-onnx ckpts/onnx/flashocc_opt.onnx \
     --out ckpts/ep1_onnx_init.pth
 # 也可显式指定：
 # --bevdet-onnx /path/bevdet-efficientnetHz-cbgs-relu6.onnx \
@@ -182,30 +205,34 @@ bash tools/dist_train.sh configs/ep1/r1.py 4 --work-dir work_dirs/ep1_r1
 
 ## 6. 训练后工具（验证 / 可视化 / 导出 / 编译）
 
-以下工具已完成并放在仓库与编译机中（详见各自 README）：
+以下工具统一在 3090 的 `/home/fjm/tong/BEVDet` 仓库中运行（`conda activate bevdet`），
+命令只需给出配置路径、模型路径、输出路径：
 
 - **精度验证**：`ep1_tools/validate_ckpt.py`（说明：`ep1_tools/README_validate.md`）。
-  全量 val 6019 帧：`ckpts/r1.pth`（epoch_1_ema）当前 mAP 0.1881 / NDS 0.2547，
-  occ mIoU 30.18（`ep1_tools/results/validate_r1.json`）。
+  `python ep1_tools/validate_ckpt.py configs/ep1/r1.py ckpt/r1.pth val/r1/`
+  检测 mAP/NDS 与占用 mIoU 一次评估完成，结果全部写入 `val/r1/`
+  （`val/r1/validate_r1.json`、`val/r1/validate_r1.log` 开头即 mAP/NDS/occ mIoU，`val/r1/bbox/pts_bbox/` 为 nuScenes 原始评估文件）。
+  全量 val 6019 帧（`ckpt/r1.pth`，epoch_1_ema）：mAP 0.2165 / NDS 0.3027，occ mIoU 30.92。
 - **可视化**：`ep1_tools/visualize_ckpt.py`（说明：`ep1_tools/README_visualize.md`）。
-  生成离线 HTML 回放页（6 相机 3D 框 + BEV 检测 + 占用预测/真值 + 阈值/播放控制）：
-  `ep1_tools/results/visualize_r1.html`（scene-0095 + scene-0103，79 帧）。
+  `python ep1_tools/visualize_ckpt.py configs/ep1/r1.py ckpt/r1.pth val/r1/visualize_r1.html`
+  生成离线 HTML 回放页（6 相机 3D 框 + BEV 检测 + 占用预测/真值 + 阈值/播放控制）。
 - **导出 ONNX**：`ep1_tools/export_onnx.py`（说明：`ep1_tools/README_export.md`）。
-  单 `img [6,3,256,704]` 输入 + 3 个动态几何索引输入（`ranks_depth/ends/rank_starts`），
-  不固定外参；输出 6 个检测头 + `occ [1,288,128,128]`；静态 shape、187 个算子
-  全部 LQ560ProV200 NPU Supported；产物在 `onnx/r1/`（含 4 帧校准/运行时输入与
-  ORT 数值校验 `validation.txt`）。
+  `python ep1_tools/export_onnx.py configs/ep1/r1.py ckpt/r1.pth onnx/r1.onnx`
+  输入 `img [6,3,256,704]` + 3 个动态几何索引输入（`ranks_depth/ends/rank_starts`），
+  输出 6 个检测头 + `occ [1,288,128,128]`；静态 shape、187 个算子全部 LQ560ProV200 NPU Supported。
+  `onnx/r1.onnx` 只放模型文件；校验记录写 `val/r1/export_r1.txt`；校准/帧数据由脚本直接写入
+  `../Compilation/data/model/BEVDet/r1.onnx`、`../Compilation/data/BEVDet/calibration/` 与 `frames/`。
 - **编译部署**：`/home/fjm/tong/Compilation/app/BEVDet`（参考官方
   `app/vision_bev/mod/bevdet`、`app/vision_occ/flashocc`、`app/sparse`）。
-  OMG 编译生成 `tmp_models/BEVDet.ortm`；`05_inference.sh -p` 单核估算
-  7.93 fps（约 126 ms/帧）；C++ 检测/占用解码 + OpenCV 可视化程序 `sample_bevdet_occ`。
-  编译数据（ONNX、校准、4 帧样例）在 `Compilation/data/model/BEVDet/` 与
-  `Compilation/data/BEVDet/`。
+  OMG 编译生成 `tmp_models/BEVDet.ortm`；`bash 05_inference.sh` 在 `results/r1/<UTC>_perf_<rand>/summary.txt` 归档单核估算与 `PC process wall time`（约 3.0 s PC 墙钟，7.93 fps / 约 126 ms/帧；结果按模型版本分目录，后续 r2/r3 分别归档到 `results/r2/`、`results/r3/`）；
+  C++ 检测/占用解码 + OpenCV 可视化程序 `sample_bevdet_occ`。
+  （`data/BEVDet/calibration/dataset.txt` 与 `app/BEVDet/input_cfg.yml` 由 `02_preprocess.sh`/`00_init.sh` 生成。）
 
 ## 7. 精度改进变体配置（r2 ~ r7）
 
 > 所有变体都在 `r1.py` 基础上**只改一处**（`_base_ = ['./r1.py']`），
-> BEV 几何仍为 FlashOcc 近场 `±25.6m / 0.4m`（128×128）、depth 44 bins，
+> 所有变体继承 r1 的新几何：BEVDet 全范围 `±51.2m / 0.8m`（128×128）、
+> depth 59 bins，occ 从共享 BEV 中心裁 `±25.6m` 再上采样 128×128；
 > 保留 CBGS；按约定暂不做 occ loss 增强/数据增广改动。
 > 新增结构全部保持**无 BN + 标准算子**（Conv/ReLU/Add/Mul/Resize/MaxPool），
 > 对 NPU 编译/导出友好。
@@ -213,7 +240,7 @@ bash tools/dist_train.sh configs/ep1/r1.py 4 --work-dir work_dirs/ep1_r1
 | 配置 | 改动部位 | 改动内容 | 可变参数 | 参数量 | 初始化权重 |
 | --- | --- | --- | --- | --- | --- |
 | `r1.py` | — | 基线（ONNX 对齐标准算子 pooling） | — | 18.27M | `ckpts/ep1_onnx_init.pth` |
-| `r2.py` | 图像 neck | `CustomFPN` → `BiFPNNeck`（两级 P4/P5 加权双向融合，重复 2 次） | `num_repeats`、`out_channels` | 21.22M | `ckpts/ep1_r1_to_r2.pth` |
+| `r2.py` | 图像 neck | `CustomFPN` → 残差式 `BiFPNNeck`（原 FPN 主路径 + 零初始化 BiFPN 双向融合分支，重复 2 次） | `num_repeats`、`out_channels` | 21.88M | `ckpts/ep1_r1_to_r2.pth` |
 | `r3.py` | det / occ 任务分支 | BEV 特征后各加 1 个零初始化 3×3 Conv 残差 adapter | `channels` | 18.57M | `ckpts/ep1_r1_to_r3.pth` |
 | `r4.py` | view transformer | `depth_net` 前加 1 个零初始化 3×3 Conv(256→256) 残差块 | — | 18.86M | `ckpts/ep1_r1_to_r4.pth` |
 | `r5.py` | 图像 neck | 每个 lateral 1×1 卷积后加 1 个零初始化 3×3 Conv 残差 | — | 19.45M | `ckpts/ep1_r1_to_r5.pth` |
@@ -222,23 +249,27 @@ bash tools/dist_train.sh configs/ep1/r1.py 4 --work-dir work_dirs/ep1_r1
 
 ### 7.1 各变体说明
 
-**r2.py：图像 BiFPN neck**（新增 `mmdet3d/models/necks/bifpn_neck.py`）
+**r2.py：图像残差式 BiFPN neck**（`mmdet3d/models/necks/bifpn_neck.py`）
 
 - 原 `CustomFPN` 是最基础的 FPN：两个 1×1 lateral → P5 上采样与 P4 相加 →
-  一个 3×3 fpn conv。`BiFPNNeck` 改为两级 P4/P5 的 BiFPN 双向融合，每次
-  repeat 含 3 个节点：
+  一个 3×3 fpn conv。`BiFPNNeck` **保留这条原始 FPN 主路径**（`lateral_convs`
+  和 `fpn_convs.0` 与 r1 同名同结构，可直接加载 r1 / ONNX 权重），并联一个
+  BiFPN 风格的双向加权融合分支，每次 repeat 含 3 个节点：
   `P4_td = Conv3x3(fuse(P4, Up(P5)))` →
   `P5_out = Conv3x3(fuse(P5, MaxPool2d(P4_td)))` →
   `P4_out = Conv3x3(fuse(P4, Up(P5_out)))`，
   `fuse` 为 fast normalized fusion：`w = ReLU(w_raw)/(sum(w_raw)+1e-4)`，
-  每个节点 2 个可学习标量权重。
+  每个节点 2 个可学习标量权重。分支输出经零初始化的 1×1 `out_proj` 以残差
+  形式加到主路径：
+  `out = fpn_conv(P4 + Up(P5)) + out_proj(BiFPN(P4, P5))`。
+- 初始时 `out_proj` 权重/偏置为 0，因此**初始 forward 与 r1 逐位一致**
+  （已实测 maxdiff=0.0）；训练时先学习 `out_proj`，随后 BiFPN 节点学习
+  多尺度融合残差。
 - 全程无 BN（Conv + bias + ReLU），上采样 bilinear `align_corners=False`，
   下采样 `MaxPool2d(kernel=2, stride=2)`，全部标准算子；输出仍为 P4 单尺度
   `(B, out_channels, 16, 44)`，下游 view transformer 不变。
-- 初始化：`lateral_convs` 与 CustomFPN 同名，直接复用基础 1×1 权重；6 个节点
-  3×3 卷积复制基础 `fpn_convs.0.conv` 权重（权重 ×2、bias 不变，用于补偿
-  normalized fusion 初始 0.5 权重，使初始响应尺度接近原 fpn_conv），
-  融合权重初始为 `[1, 1]`（归一化后各 0.5）。
+- 注意：第一版 r2 采用“纯 BiFPN 替换 + 把 r1 的 fpn_conv 权重 ×2 复制到
+  全部 6 个串行节点”的初始化，导致激活爆炸/ReLU 截断，详见 7.4 节。
 
 **r3.py：检测/占用分支残差 adapter**（新增 `mmdet3d/models/necks/task_adapter.py`）
 
@@ -253,7 +284,7 @@ bash tools/dist_train.sh configs/ep1/r1.py 4 --work-dir work_dirs/ep1_r1
 
 - `LSSViewTransformerOnnx` 新增 `depth_pre_residual=True`：在 1×1 `depth_net`
   （256→108）之前增加 `x = x + Conv3x3(ReLU(x))`（256→256，零初始化），
-  初始恒等；可学习图像特征的空间上下文后再预测 depth(44)+context(64)。
+  初始恒等；可学习图像特征的空间上下文后再预测 depth(59)+context(64)。
 - 注意使用 out-of-place ReLU（`inplace=False`），避免修改共享输入特征。
 
 **r5.py：lateral 后 3×3 残差卷积**（修改 `necks/fpn.py`，新增可选参数）
@@ -280,7 +311,7 @@ bash tools/dist_train.sh configs/ep1/r1.py 4 --work-dir work_dirs/ep1_r1
   `forward_train` 额外计算：
   `loss_depth = get_depth_loss(gt_depth, depth) * depth_loss_weight`，
   其中 `get_depth_loss` 复用 BEVDepth 的实现（`get_downsampled_gt_depth` 把
-  每像素 LiDAR 深度按 16×16 下采样取最近深度，按 `grid_config` 44 个
+  每像素 LiDAR 深度按 16×16 下采样取最近深度，按 `grid_config` 59 个
   深度 bin 编码 one-hot，对 `depth_net` 的 softmax 深度概率做 masked BCE，
   只统计有 LiDAR 深度的像素），仅在训练阶段计算，不改变推理/导出计算图。
 - `train_pipeline` 在 `BEVAug` 后增加 `LoadPointsFromFile`（5 维 LiDAR 点）
@@ -301,8 +332,9 @@ bash tools/dist_train.sh configs/ep1/r1.py 4 --work-dir work_dirs/ep1_r1
 - r3/r4/r5 新增的残差分支零初始化，初始 forward 与 r1 完全一致，直接从 r1
   权重继续微调（默认 5 epoch）；
 - r6 的 320 通道结构由工具把 r1 权重零填充嵌入，初始 forward 与 r1 等价；
-- r2 的 BiFPN 的 lateral 与节点 3×3 卷积由工具从 r1 的
-  `img_neck.lateral_convs.*` / `img_neck.fpn_convs.0` 映射初始化；
+- r2 的残差 BiFPN：主路径 `lateral_convs` / `fpn_convs.0` 直接复制 r1
+  权重，BiFPN 分支节点使用默认初始化，`out_proj` 零初始化，初始 forward
+  与 r1 逐位一致；
 - r7 结构不变，直接复制 r1 权重后加深度监督继续微调。
 
 r1 训练完成后（当前仍在训练），按下面命令生成各变体的 warm-start 权重
@@ -372,7 +404,39 @@ bash tools/dist_train.sh configs/ep1/r7.py 4 --work-dir work_dirs/ep1_r7
   | r4 | 0.0 | depth 残差恒等，逐位一致 |
   | r5 | 0.0 | lateral 残差恒等，逐位一致 |
   | r6 | 5.7e-6 | 多 64 个零通道导致的卷积累加顺序差异 |
-  | r2 | —（结构改变，输出形状相同且全部有限） | det 6 头 + occ `(1,128,128,16,18)` 正常 |
+  | r2 | 0.0 | 残差 BiFPN 改造后 `out_proj` 零初始化，初始与 r1 逐位一致 |
 - r7：真实训练集单个样本 pipeline 正常输出 `gt_depth [6,256,704]`
   （样本内约 1.57 万非零像素），collate 后 `[B,6,256,704]`；合成的
   depth softmax 与 gt_depth 调用 `get_depth_loss` 返回有限标量。
+
+
+### 7.4 r2 首轮训练问题记录与修复
+
+第一轮自动队列（2026-12-23）中 r2（旧版纯 BiFPN 替换）训练了 5 个 epoch，
+但日志显示完全没有收敛：
+
+- r1 从 ONNX 初始化 20 epoch 最终 train loss 平均约 0.95（heatmap ≈0.46）；
+- 旧 r2 第一轮 epoch 平均 loss ≈5.27（heatmap 3.69、occ 0.58），第 2 轮降到
+  4.75 后第 2~5 轮一直卡在 4.73 左右；同时参数量几乎没怎么更新
+  （fusion weights 仍 ≈0.98~0.99，节点卷积均值几乎不变）。
+
+原因不是单纯训练太短，而是旧版 BiFPN 的初始化和节点堆叠方式有问题：
+
+- 旧工具把 r1 训练好的 `fpn_convs.0`（3×3，256→256）权重 ×2 复制到全部
+  6 个串行 BiFPN 节点，并加了 ReLU。该权重原本只为“单次卷积”训练，
+  重复复合后激活被指数级放大；
+- 实测同一输入下 neck 特征：r1 absmax 21.4 / std 3.22 / 零值比例 0；
+  旧 r2 初始化时 absmax 453 / mean 39.6 / std 65.0 / ReLU 零值比例 53%，
+  heatmap logits 达到 ±2005；训练 5 epoch 后 neck 特征仍 absmax 548 /
+  std 59，检测头只能收缩到近似全背景预测，loss 自然卡死。
+
+修复方案（已更新 `bifpn_neck.py`、`tools/build_ep1_variant_ckpt.py`、
+`configs/ep1/r2.py` 并重新生成 `ckpts/ep1_r1_to_r2.pth`）：
+
+- 保留原 CustomFPN 主路径，BiFPN 分支以零初始化 1×1 `out_proj` 残差接入，
+  初始 forward 与 r1 逐位一致（maxdiff 0.0），neck 特征 std 恢复为 3.21；
+- 分支节点卷积不再复制旧 fpn 权重，使用默认 Kaiming 初始化，融合权重
+  `[1, 1]`，提升训练稳定性；
+- `tools/retrain_r2_fixed.sh` 会自动等待 r2~r7 队列全部结束后，归档旧
+  `work_dirs/ep1_r2`（→ `work_dirs/ep1_r2_badinit_<时间戳>`）并重训修复后的
+  r2 到 `work_dirs/ep1_r2`，日志在 `work_dirs/ep1_r2_retrain.log`。
