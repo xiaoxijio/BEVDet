@@ -219,12 +219,12 @@ bash tools/dist_train.sh configs/ep1/r1.py 4 --work-dir work_dirs/ep1_r1
 - **导出 ONNX**：`ep1_tools/export_onnx.py`（说明：`ep1_tools/README_export.md`）。
   `python ep1_tools/export_onnx.py configs/ep1/r1.py ckpt/r1.pth onnx/r1.onnx`
   输入 `img [6,3,256,704]` + 3 个动态几何索引输入（`ranks_depth/ends/rank_starts`），
-  输出 6 个检测头 + `occ [1,288,128,128]`（occ 分支含中心 64×64 裁剪 + 双线性上采样 128×128）；静态 shape、190 个算子全部 LQ560ProV200 NPU Supported；默认 `N_CAP=200000 / V_CAP=16384`。
+  输出 6 个检测头 + `occ [1,288,128,128]`（occ 分支含中心 64×64 裁剪 + 双线性上采样 128×128）；静态 shape、193 个算子全部 LQ560ProV200 NPU Supported；默认 `N_CAP=184320 / V_CAP=13312`；occ 图内 ArgMax 压缩为 int32 `[1,16,128,128]` 标签输出。
   `onnx/r1.onnx` 只放模型文件；校验记录写 `val/r1/export_r1.txt`；校准/帧数据由脚本直接写入
   `../Compilation/data/model/BEVDet/r1.onnx`、`../Compilation/data/BEVDet/calibration/` 与 `frames/`。
 - **编译部署**：`/home/fjm/tong/Compilation/app/BEVDet`（参考官方
   `app/vision_bev/mod/bevdet`、`app/vision_occ/flashocc`、`app/sparse`）。
-  OMG 编译生成 `tmp_models/BEVDet.ortm`；`bash 05_inference.sh` 在 `results/r1/<UTC>_perf_<rand>/summary.txt` 归档单核估算与 `PC process wall time`（新 r1：约 3.0 s PC 墙钟，6.17 fps / 约 162 ms/帧；结果按模型版本分目录，后续 r2/r3 分别归档到 `results/r2/`、`results/r3/`）；
+  OMG 编译生成 `tmp_models/BEVDet.ortm`；`bash 05_inference.sh` 在 `results/r1/<UTC>_perf_<rand>/summary.txt` 归档单核估算与 `PC process wall time`（新 r1：约 4.3 s PC 墙钟，16.56 fps / 约 60.40 ms/帧；结果按模型版本分目录，后续 r2/r3 分别归档到 `results/r2/`、`results/r3/`）；
   C++ 检测/占用解码 + OpenCV 可视化程序 `sample_bevdet_occ`。
   （`data/BEVDet/calibration/dataset.txt` 与 `app/BEVDet/input_cfg.yml` 由 `02_preprocess.sh`/`00_init.sh` 生成。）
 

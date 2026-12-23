@@ -5,16 +5,19 @@
     输入：
       img          float32 [6, 3, 256, 704]
       ranks_depth  int32   [N_CAP]   按 BEV 体素排序的有效点索引，指向展平后的
-                                     depth[6,59,16,44]；补位为 N_ALL
-                                     （volume 末尾追加的一行零向量）
+                                     depth[6,59,16,44]；补位为 0
+                                     （补位行在有效点之后，ends 只索引有效范围）
+      ranks_feat   int32   [N_CAP]   对应的 feat 行索引，指向展平后的
+                                     feat[6,16,44,64]（共 4224 行）；补位为 0
       ends         int32   [V_CAP]   每个 BEV 体素在 cumsum 中的结束位置；
                                      补位为最后一个有效 end
       rank_starts  int32   [V_CAP]   每个 BEV 体素的编号 (y*128+x)；
                                      补位为 DUMMY=V*1（额外一行 dummy）
     输出：
       reg, height, dim, rot, vel, heatmap  float32 [1, C, 128, 128]
-      occ                                  float32 [1, 288, 128, 128]
-                                           （channel = dz*18 + cls，H=Y，W=X）
+      occ                                  int32   [1, 16, 128, 128]
+                                           （图内 ArgMax 压缩后的类别标签，
+                                             channel=dz，空间 H=Y、W=X）
 
 图中只使用 OMG 2.1.6 在 LQ560ProV200 上支持的算子（与官方优化后的
 bevdet/flashocc ONNX 属于同类算子）。输出 ONNX 写到指定路径（onnx/ 只放模型），
@@ -96,9 +99,9 @@ class R1OnnxWrapper(nn.Module):
         self.bev_z = int(vt.grid_size[2])          # 1
         assert self.bev_z == 1
         self.n_all = self.n_cams * self.depth_bins * self.feat_h * self.feat_w
-        # ranks_depth 补位选中的行 -> 恰好为零行
-        self.register_buffer(
-            'zero_row', torch.zeros(1, self.feat_channels))
+        self.n_feat_rows = self.n_cams * self.feat_h * self.feat_w  # 4224
+        self.occ_dz = int(model.occ_head.Dz)
+        self.occ_classes = int(model.occ_head.num_classes)
         # channel-last 的 BEV 缓冲：第 0..Y*X-1 行为真实体素，最后一行
         # 作为补位槽位的 dummy 目标。
         self.register_buffer(
@@ -109,7 +112,7 @@ class R1OnnxWrapper(nn.Module):
         self.register_buffer(
             'zero_upd_row', torch.zeros(1, self.feat_channels))
 
-    def forward(self, img, ranks_depth, ends, rank_starts):
+    def forward(self, img, ranks_depth, ranks_feat, ends, rank_starts):
         m = self.model
         x = m.img_backbone(img)
         x = m.img_neck(x)
@@ -119,11 +122,16 @@ class R1OnnxWrapper(nn.Module):
         vx = m.img_view_transformer.depth_net(x)       # 形状 [6, D+64, 16, 44]
         depth = vx[:, :self.depth_bins].softmax(dim=1)  # 形状 [6, 59, 16, 44]
         feat = vx[:, self.depth_bins:]                  # 形状 [6, 64, 16, 44]
-        vol = (depth.unsqueeze(1) * feat.unsqueeze(2))
-        vol = vol.permute(0, 2, 3, 4, 1).reshape(
-            self.n_all, self.feat_channels)             # 形状 [249216, 64]
-        vol = torch.cat([vol, self.zero_row], dim=0)    # 形状 [249217, 64]
-        pts = vol.index_select(0, ranks_depth)          # 形状 [N_CAP, 64]
+        # 不再物化完整体积 [6,64,59,16,44]（16M 元素，NPU 上很慢）：
+        # 直接按 ranks_depth / ranks_feat 取出有效点的 depth 与 feat 再相乘。
+        depth_flat = depth.reshape(self.n_all)          # 形状 [249216]
+        feat_rows = feat.permute(0, 2, 3, 1).reshape(
+            self.n_feat_rows, self.feat_channels)       # 形状 [4224, 64]
+        # 补位索引都填 0：补位行在有效点之后，ends 只索引前 n_kept 个点，
+        # 因此补位行不会影响任何体素的和。
+        d_sel = depth_flat.index_select(0, ranks_depth)  # 形状 [N_CAP]
+        f_sel = feat_rows.index_select(0, ranks_feat)    # 形状 [N_CAP, 64]
+        pts = f_sel * d_sel.unsqueeze(1)                 # 形状 [N_CAP, 64]
         cs = pts.cumsum(dim=0)                          # 形状 [N_CAP, 64]
         ge = cs.index_select(0, ends)                   # 形状 [V_CAP, 64]
         # OMG 2.1.6 的 VoxelPoolingToMatMulPass 对经典差分布局
@@ -150,7 +158,12 @@ class R1OnnxWrapper(nn.Module):
         # 中心 64x64（±25.6m）并双线性上采样回 128x128（0.4m 网格），
         # 再送入 occ_head；注意与模型实现保持对称。
         occ_feat = m._occ_feat([bev])                   # 形状 [1, 128, 128, 128]
-        occ = m.occ_head.forward_nchw(occ_feat)         # 形状 [1, 288, 128, 128]
+        occ_logits = m.occ_head.forward_nchw(occ_feat)  # 形状 [1, 288, 128, 128]
+        # 在类别维（18 类）做 ArgMax，把 occ 输出压缩为 int32 类别标签
+        # [1, Dz=16, Y=128, X=128]，输出体积从 ~18.9MB 降到 ~1MB。
+        occ = occ_logits.view(1, self.occ_dz, self.occ_classes,
+                              self.bev_y, self.bev_x).argmax(dim=2)
+        occ = occ.to(torch.int32)                       # 形状 [1, 16, 128, 128]
         return (d['reg'], d['height'], d['dim'], d['rot'], d['vel'],
                 d['heatmap'], occ)
 
@@ -159,7 +172,7 @@ class R1OnnxWrapper(nn.Module):
 # 几何索引（逐帧动态外参/内参/几何）
 # ----------------------------------------------------------------------------
 def geometry_indices(model, data, n_cap, v_cap, n_all):
-    """为单个数据集样本计算 3 个索引数组。
+    """为单个数据集样本计算 4 个索引数组（ranks_depth/ranks_feat/ends/rank_starts）。
 
     与 configs/ep1/r1.py 中 BEVDet.prepare_inputs +
     LSSViewTransformer.get_lidar_coor + voxel_pooling_prepare_v2 的逻辑一致。
@@ -194,8 +207,11 @@ def geometry_indices(model, data, n_cap, v_cap, n_all):
             % (n_vox, v_cap, n_vox))
     ends_v = (ist.long() + ilen.long() - 1).numpy().astype(np.int32)
     starts_v = rb[ist.long()].numpy().astype(np.int32)
-    ranks_depth = np.full((n_cap,), n_all, dtype=np.int32)
+    # 补位填 0（合法索引即可）：补位行排在有效点之后，ends 只索引有效范围。
+    ranks_depth = np.zeros((n_cap,), dtype=np.int32)
     ranks_depth[:n_kept] = rd.numpy().astype(np.int32)
+    ranks_feat = np.zeros((n_cap,), dtype=np.int32)
+    ranks_feat[:n_kept] = rf.numpy().astype(np.int32)
     ends = np.full((v_cap,), ends_v[-1], dtype=np.int32)
     ends[:n_vox] = ends_v
     rank_starts = np.full((v_cap,), 128 * 128, dtype=np.int32)
@@ -203,7 +219,7 @@ def geometry_indices(model, data, n_cap, v_cap, n_all):
     stats = dict(n_kept=n_kept, n_vox=n_vox,
                  max_rank_bev=int(starts_v.max()),
                  min_rank_bev=int(starts_v.min()))
-    return ranks_depth, ends, rank_starts, stats
+    return ranks_depth, ranks_feat, ends, rank_starts, stats
 
 
 def frame_array(data):
@@ -373,12 +389,12 @@ def parse_args():
                         help='Compilation/data 目录；存在时直接把 '
                              'model/calibration/frames 写到这里'
                              '（默认：../Compilation/data）')
-    parser.add_argument('--n-cap', type=int, default=200000,
-                        help='ranks_depth 补位后的有效点容量'
-                             '（新 r1 几何：val N_kept 约 179,300..179,971）')
-    parser.add_argument('--v-cap', type=int, default=16384,
+    parser.add_argument('--n-cap', type=int, default=184320,
+                        help='ranks_depth/ranks_feat 补位后的有效点容量'
+                             '（新 r1 几何：val N_kept 最大约 179,971，留余量）')
+    parser.add_argument('--v-cap', type=int, default=13312,
                         help='ends/rank_starts 补位后的 BEV 体素容量'
-                             '（新 r1 几何：val N_vox 最大约 11,977）')
+                             '（新 r1 几何：val N_vox 最大约 11,977，留余量）')
     parser.add_argument('--calib-indices', type=int, nargs='*', default=None,
                         help='显式指定用于校准的 val 数据集索引')
     parser.add_argument('--num-calib-frames', type=int, default=4)
@@ -424,11 +440,12 @@ def write_compile_data(root, onnx_path, dataset, calib_indices, calib_data,
         shutil.rmtree(calib_out)
     os.makedirs(calib_out)
     for k, idx in enumerate(calib_indices):
-        img, rd, ends, rs, stats = calib_data[idx]
+        img, rd, rf, ends, rs, stats = calib_data[idx]
         cfg_dir = osp.join(calib_out, '%04d' % k)
         os.makedirs(cfg_dir)
         arrays = OrderedDict([('img', img), ('ranks_depth', rd),
-                              ('ends', ends), ('rank_starts', rs)])
+                              ('ranks_feat', rf), ('ends', ends),
+                              ('rank_starts', rs)])
         for name, arr in arrays.items():
             arr.astype(input_dtypes[name], copy=False).tofile(
                 osp.join(cfg_dir, name + '.bin'))
@@ -442,10 +459,11 @@ def write_compile_data(root, onnx_path, dataset, calib_indices, calib_data,
         os.makedirs(dst)
         info = dataset.data_infos[idx]
         token = info['token']
-        img, rd, ends, rs, stats = calib_data[idx]
+        img, rd, rf, ends, rs, stats = calib_data[idx]
         img.astype(np.float32).tofile(
             osp.join(dst, token + '_6x3x256x704.bin'))
         rd.astype(np.float32).tofile(osp.join(dst, 'ranks_depth.f32.bin'))
+        rf.astype(np.float32).tofile(osp.join(dst, 'ranks_feat.f32.bin'))
         ends.astype(np.float32).tofile(osp.join(dst, 'ends.f32.bin'))
         rs.astype(np.float32).tofile(osp.join(dst, 'rank_starts.f32.bin'))
         cams_json = []
@@ -527,12 +545,14 @@ def main():
     input_shapes = OrderedDict([
         ('img', [6, 3, 256, 704]),
         ('ranks_depth', [args.n_cap]),
+        ('ranks_feat', [args.n_cap]),
         ('ends', [args.v_cap]),
         ('rank_starts', [args.v_cap]),
     ])
     input_dtypes = OrderedDict([
         ('img', np.float32), ('ranks_depth', np.int32),
-        ('ends', np.int32), ('rank_starts', np.int32)])
+        ('ranks_feat', np.int32), ('ends', np.int32),
+        ('rank_starts', np.int32)])
 
     # 记录 interpolate 调用形状，用于清理 Resize（仅做一次干净的 forward）
     _interp_calls = []
@@ -547,9 +567,10 @@ def main():
     try:
         d_img = torch.zeros(6, 3, 256, 704)
         d_rd = torch.zeros(args.n_cap, dtype=torch.int32)
+        d_rf = torch.zeros(args.n_cap, dtype=torch.int32)
         d_ends = torch.zeros(args.v_cap, dtype=torch.int32)
         d_rs = torch.zeros(args.v_cap, dtype=torch.int32)
-        wrapper(d_img, d_rd, d_ends, d_rs)
+        wrapper(d_img, d_rd, d_rf, d_ends, d_rs)
     finally:
         torch.nn.functional.interpolate = _orig_interp
     print('interpolate calls:', [(tuple(a[2:]), tuple(b[2:])) for a, b in _interp_calls],
@@ -559,18 +580,19 @@ def main():
     for idx in calib_indices:
         data = dataset[idx]
         img = frame_array(data)
-        rd, ends, rs, stats = geometry_indices(model, data, args.n_cap,
-                                               args.v_cap, n_all)
-        calib_data[idx] = (img, rd, ends, rs, stats)
+        rd, rf, ends, rs, stats = geometry_indices(
+            model, data, args.n_cap, args.v_cap, n_all)
+        calib_data[idx] = (img, rd, rf, ends, rs, stats)
         print('frame %d: %s' % (idx, json.dumps(stats)), flush=True)
 
     first_idx = calib_indices[0]
-    img, rd, ends, rs, _ = calib_data[first_idx]
+    img, rd, rf, ends, rs, _ = calib_data[first_idx]
     tmp_onnx = onnx_path + '.tmp'
     torch.onnx.export(
         wrapper,
         (torch.from_numpy(img), torch.from_numpy(rd),
-         torch.from_numpy(ends), torch.from_numpy(rs)),
+         torch.from_numpy(rf), torch.from_numpy(ends),
+         torch.from_numpy(rs)),
         tmp_onnx, input_names=list(input_shapes.keys()),
         output_names=OUTPUT_NAMES, opset_version=args.opset)
     model_onnx = cleanup_onnx(tmp_onnx, onnx_path, _interp_calls)
@@ -583,8 +605,9 @@ def main():
     print('ONNX inputs:', [(i.name, [d.dim_value for d in i.type.tensor_type.shape.dim],
                             i.type.tensor_type.elem_type)
                            for i in model_onnx.graph.input])
-    print('ONNX outputs:', [(o.name, [d.dim_value for d in o.type.tensor_type.shape.dim])
-                            for o in model_onnx.graph.output])
+    print('ONNX outputs:', [(o.name, [d.dim_value for d in o.type.tensor_type.shape.dim],
+                            o.type.tensor_type.elem_type)
+                           for o in model_onnx.graph.output])
 
     # 校验：在每个校准帧上对比 PyTorch wrapper 与 ONNXRuntime
     validation_lines = []
@@ -602,9 +625,9 @@ def main():
         if sess_inputs != list(input_shapes.keys()):
             raise RuntimeError('unexpected ort input order %s' % sess_inputs)
         for k, idx in enumerate(calib_indices):
-            img, rd, ends, rs, stats = calib_data[idx]
-            feed = {'img': img, 'ranks_depth': rd, 'ends': ends,
-                    'rank_starts': rs}
+            img, rd, rf, ends, rs, stats = calib_data[idx]
+            feed = {'img': img, 'ranks_depth': rd, 'ranks_feat': rf,
+                    'ends': ends, 'rank_starts': rs}
             t1 = time.time()
             ort_outs = sess.run(None, feed)
             t_ort = time.time() - t1
@@ -612,11 +635,20 @@ def main():
             with torch.no_grad():
                 pt_outs = wrapper(torch.from_numpy(img),
                                   torch.from_numpy(rd),
+                                  torch.from_numpy(rf),
                                   torch.from_numpy(ends),
                                   torch.from_numpy(rs))
             t_pt = time.time() - t1
             errs = []
+            occ_mismatch = 0
+            occ_total = 0
             for name, p, o in zip(OUTPUT_NAMES, pt_outs, ort_outs):
+                if name == 'occ':
+                    pn = p.numpy().astype(np.int64)
+                    on = np.asarray(o).astype(np.int64)
+                    occ_mismatch = int((pn != on).sum())
+                    occ_total = int(pn.size)
+                    continue
                 pn = p.numpy()
                 dmax = float(np.abs(pn - o).max())
                 amp = max(float(np.abs(pn).max()), 1e-6)
@@ -624,16 +656,18 @@ def main():
             worst = max(e[1] for e in errs)
             worst_rel = max(e[2] for e in errs)
             line = ('frame=%d idx=%d n_kept=%d n_vox=%d ort=%.2fs pt=%.2fs '
-                    'max_abs_diff=%.6g max_rel_diff=%.3g ortm_ort_ms=%.1f '
+                    'max_abs_diff=%.6g max_rel_diff=%.3g '
+                    'occ_label_mismatch=%d/%d ortm_ort_ms=%.1f '
                     % (k, idx, stats['n_kept'], stats['n_vox'], t_ort, t_pt,
-                       worst, worst_rel, t_ort * 1000))
+                       worst, worst_rel, occ_mismatch, occ_total,
+                       t_ort * 1000))
             line += ' '.join('%s:%.3g' % (e[0], e[1]) for e in errs)
             print(line, flush=True)
             validation_lines.append(line)
             # FP32 ORT vs PyTorch 数值容差（atol + rtol * |out|）；
             # 新 ckpt 中 vel 等输出幅值可达约 11。
             bad = [e for e in errs if e[1] > 1e-2 + 1e-2 * e[3]]
-            if bad:
+            if bad or occ_mismatch > max(1, int(0.001 * occ_total)):
                 raise RuntimeError('ORT/PyTorch mismatch: %s' % line)
         # 同时在帧 0 上对比 wrapper 与原始动态几何模型
         try:
@@ -652,19 +686,23 @@ def main():
                     img_metas=[{}])
                 ref_d = model.pts_bbox_head(feats)[0][0]
                 ref_occ = model.occ_head(model._occ_feat(feats))
-            ref = [ref_d[k] for k in OUTPUT_NAMES[:6]] + [ref_occ]
-            img, rd, ends, rs, _ = calib_data[calib_indices[0]]
+            ref = [ref_d[k] for k in OUTPUT_NAMES[:6]]
+            img, rd, rf, ends, rs, _ = calib_data[calib_indices[0]]
             with torch.no_grad():
                 w_outs = wrapper(torch.from_numpy(img),
                                  torch.from_numpy(rd),
+                                 torch.from_numpy(rf),
                                  torch.from_numpy(ends),
                                  torch.from_numpy(rs))
             diffs = []
-            for name, a, b in zip(OUTPUT_NAMES, ref, w_outs):
-                if name == 'occ':  # ref 形状为 [1,X,Y,Dz,C]，wrapper 输出为 [1,288,Y,X]
-                    b = b.view(1, 16, 18, 128, 128).permute(0, 4, 3, 1, 2)
+            for name, a, b in zip(OUTPUT_NAMES[:6], ref, w_outs[:6]):
                 dmax = float((a - b).abs().max())
                 diffs.append((name, dmax))
+            # wrapper occ 输出 [1,Dz,Y,X] int32 标签；ref_occ 为 [1,X,Y,Dz,C] logits
+            ref_occ_label = ref_occ.argmax(-1).long()
+            occ_label = w_outs[6].permute(0, 3, 2, 1).long()
+            diffs.append(('occ_label_mismatch',
+                           int((occ_label != ref_occ_label).sum())))
             msg = ('wrapper_vs_model idx=%d ' % calib_indices[0] +
                    ' '.join('%s:%.3g' % x for x in diffs))
             print(msg, flush=True)
