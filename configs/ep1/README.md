@@ -182,25 +182,28 @@ bash tools/dist_train.sh configs/ep1/r1.py 4 --work-dir work_dirs/ep1_r1
 
 ## 6. 训练后工具（验证 / 可视化 / 导出 / 编译）
 
-以下工具已完成并放在仓库与编译机中（详见各自 README）：
+以下工具统一在 3090 的 `/home/fjm/tong/BEVDet` 仓库中运行（`conda activate bevdet`），
+命令只需给出配置路径、模型路径、输出路径：
 
 - **精度验证**：`ep1_tools/validate_ckpt.py`（说明：`ep1_tools/README_validate.md`）。
-  全量 val 6019 帧：`ckpts/r1.pth`（epoch_1_ema）当前 mAP 0.1881 / NDS 0.2547，
-  occ mIoU 30.18（`ep1_tools/results/validate_r1.json`）。
+  `python ep1_tools/validate_ckpt.py configs/ep1/r1.py ckpt/r1.pth val/r1/`
+  检测 mAP/NDS 与占用 mIoU 一次评估完成，结果全部写入 `val/r1/`
+  （`val/r1/validate_r1.json`、`val/r1/validate_r1.log` 开头即 mAP/NDS/occ mIoU，`val/r1/bbox/pts_bbox/` 为 nuScenes 原始评估文件）。
+  全量 val 6019 帧（`ckpt/r1.pth`，epoch_1_ema）：mAP 0.2165 / NDS 0.3027，occ mIoU 30.92。
 - **可视化**：`ep1_tools/visualize_ckpt.py`（说明：`ep1_tools/README_visualize.md`）。
-  生成离线 HTML 回放页（6 相机 3D 框 + BEV 检测 + 占用预测/真值 + 阈值/播放控制）：
-  `ep1_tools/results/visualize_r1.html`（scene-0095 + scene-0103，79 帧）。
+  `python ep1_tools/visualize_ckpt.py configs/ep1/r1.py ckpt/r1.pth val/r1/visualize_r1.html`
+  生成离线 HTML 回放页（6 相机 3D 框 + BEV 检测 + 占用预测/真值 + 阈值/播放控制）。
 - **导出 ONNX**：`ep1_tools/export_onnx.py`（说明：`ep1_tools/README_export.md`）。
-  单 `img [6,3,256,704]` 输入 + 3 个动态几何索引输入（`ranks_depth/ends/rank_starts`），
-  不固定外参；输出 6 个检测头 + `occ [1,288,128,128]`；静态 shape、187 个算子
-  全部 LQ560ProV200 NPU Supported；产物在 `onnx/r1/`（含 4 帧校准/运行时输入与
-  ORT 数值校验 `validation.txt`）。
+  `python ep1_tools/export_onnx.py configs/ep1/r1.py ckpt/r1.pth onnx/r1.onnx`
+  输入 `img [6,3,256,704]` + 3 个动态几何索引输入（`ranks_depth/ends/rank_starts`），
+  输出 6 个检测头 + `occ [1,288,128,128]`；静态 shape、187 个算子全部 LQ560ProV200 NPU Supported。
+  `onnx/r1.onnx` 只放模型文件；校验记录写 `val/r1/export_r1.txt`；校准/帧数据由脚本直接写入
+  `../Compilation/data/model/BEVDet/r1.onnx`、`../Compilation/data/BEVDet/calibration/` 与 `frames/`。
 - **编译部署**：`/home/fjm/tong/Compilation/app/BEVDet`（参考官方
   `app/vision_bev/mod/bevdet`、`app/vision_occ/flashocc`、`app/sparse`）。
-  OMG 编译生成 `tmp_models/BEVDet.ortm`；`05_inference.sh -p` 单核估算
-  7.93 fps（约 126 ms/帧）；C++ 检测/占用解码 + OpenCV 可视化程序 `sample_bevdet_occ`。
-  编译数据（ONNX、校准、4 帧样例）在 `Compilation/data/model/BEVDet/` 与
-  `Compilation/data/BEVDet/`。
+  OMG 编译生成 `tmp_models/BEVDet.ortm`；`bash 05_inference.sh` 在 `results/r1/<UTC>_perf_<rand>/summary.txt` 归档单核估算与 `PC process wall time`（约 3.0 s PC 墙钟，7.93 fps / 约 126 ms/帧；结果按模型版本分目录，后续 r2/r3 分别归档到 `results/r2/`、`results/r3/`）；
+  C++ 检测/占用解码 + OpenCV 可视化程序 `sample_bevdet_occ`。
+  （`data/BEVDet/calibration/dataset.txt` 与 `app/BEVDet/input_cfg.yml` 由 `02_preprocess.sh`/`00_init.sh` 生成。）
 
 ## 7. 精度改进变体配置（r2 ~ r7）
 

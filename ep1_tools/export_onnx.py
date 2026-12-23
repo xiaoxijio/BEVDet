@@ -17,14 +17,17 @@ Interface (static shapes, dynamic geometry indices supplied per frame by host):
                                            (channel = dz*18 + cls, H=Y, W=X)
 
 The graph only uses ops supported by OMG 2.1.6 on LQ560ProV200 (same family
-of ops as the official bevdet/flashocc optimized ONNX).  Calibration frames
-(onnx dtype, int32 index bins) and runtime bins (FP32, ORTM input dtype) are
-written as well, and every calibration frame is checked against ONNXRuntime.
+of ops as the official bevdet/flashocc optimized ONNX).  The output ONNX is
+written to the given path (only the model goes into onnx/), the verification
+record goes to val/<name>/export_<name>.txt, and compilation-side calibration/frames
+data is written directly into ../Compilation/data when that directory exists.
+Every calibration frame is checked against ONNXRuntime.
 """
 import argparse
 import json
 import os
 import os.path as osp
+import shutil
 import time
 from collections import OrderedDict, defaultdict
 
@@ -357,10 +360,16 @@ def select_calib_indices(dataset, count):
 # ----------------------------------------------------------------------------
 def parse_args():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--config', default='configs/ep1/r1.py')
-    parser.add_argument('--checkpoint', default='ckpts/r1.pth')
-    parser.add_argument('--output-dir', default='onnx/r1')
-    parser.add_argument('--name', default='r1')
+    parser.add_argument('config', nargs='?', default='configs/ep1/r1.py',
+                        help='config path (default: configs/ep1/r1.py)')
+    parser.add_argument('checkpoint', nargs='?', default='ckpt/r1.pth',
+                        help='checkpoint path (default: ckpt/r1.pth)')
+    parser.add_argument('out_onnx', nargs='?', default='onnx/r1.onnx',
+                        help='output ONNX path (default: onnx/r1.onnx)')
+    parser.add_argument('--compile-data-root', default='../Compilation/data',
+                        help='Compilation/data dir; model/calibration/frames are '
+                             'written here directly when the dir exists '
+                             '(default: ../Compilation/data)')
     parser.add_argument('--n-cap', type=int, default=112000,
                         help='padded kept-point capacity of ranks_depth')
     parser.add_argument('--v-cap', type=int, default=8192,
@@ -371,6 +380,113 @@ def parse_args():
     parser.add_argument('--opset', type=int, default=16)
     parser.add_argument('--skip-verify', action='store_true')
     return parser.parse_args()
+
+
+def get_gt_occ(info, crop=128):
+    data = np.load(osp.join(info['occ_path'], 'labels.npz'))
+    sem = data['semantics']
+    mask = data['mask_camera'].astype(np.uint8)
+    h, w = sem.shape[:2]
+    top, left = (h - crop) // 2, (w - crop) // 2
+    sl = (slice(top, top + crop), slice(left, left + crop))
+    return sem[sl], mask[sl]
+
+
+def write_compile_data(root, onnx_path, dataset, calib_indices, calib_data,
+                       input_dtypes):
+    """Write compilation-side assets directly into Compilation/data.
+
+    Layout expected by Compilation/app/BEVDet:
+        <root>/model/BEVDet/<onnx>
+        <root>/BEVDet/calibration/0000../*.bin   (int32 index bins + img)
+        <root>/BEVDet/frames/1../...             (runtime FP32 bins + jpg/meta/occ gt)
+    Returns the written root, or None if the directory does not exist.
+    """
+    from pyquaternion import Quaternion
+    root_abs = osp.abspath(root)
+    if not osp.isdir(root_abs):
+        print('Compilation data root %s not found; skip compile data generation'
+              % root_abs)
+        return None
+    model_dir = osp.join(root_abs, 'model', 'BEVDet')
+    os.makedirs(model_dir, exist_ok=True)
+    dst_onnx = osp.join(model_dir, osp.basename(onnx_path))
+    shutil.copy2(onnx_path, dst_onnx)
+
+    calib_out = osp.join(root_abs, 'BEVDet', 'calibration')
+    if osp.exists(calib_out):
+        shutil.rmtree(calib_out)
+    os.makedirs(calib_out)
+    for k, idx in enumerate(calib_indices):
+        img, rd, ends, rs, stats = calib_data[idx]
+        cfg_dir = osp.join(calib_out, '%04d' % k)
+        os.makedirs(cfg_dir)
+        arrays = OrderedDict([('img', img), ('ranks_depth', rd),
+                              ('ends', ends), ('rank_starts', rs)])
+        for name, arr in arrays.items():
+            arr.astype(input_dtypes[name], copy=False).tofile(
+                osp.join(cfg_dir, name + '.bin'))
+
+    frames_out = osp.join(root_abs, 'BEVDet', 'frames')
+    if osp.exists(frames_out):
+        shutil.rmtree(frames_out)
+    os.makedirs(frames_out)
+    for k, idx in enumerate(calib_indices):
+        dst = osp.join(frames_out, str(k + 1))
+        os.makedirs(dst)
+        info = dataset.data_infos[idx]
+        token = info['token']
+        img, rd, ends, rs, stats = calib_data[idx]
+        img.astype(np.float32).tofile(
+            osp.join(dst, token + '_6x3x256x704.bin'))
+        rd.astype(np.float32).tofile(osp.join(dst, 'ranks_depth.f32.bin'))
+        ends.astype(np.float32).tofile(osp.join(dst, 'ends.f32.bin'))
+        rs.astype(np.float32).tofile(osp.join(dst, 'rank_starts.f32.bin'))
+        cams_json = []
+        for name in CAM_ORDER:
+            cam = info['cams'][name]
+            src_img = cam['data_path']
+            ext = osp.splitext(src_img)[1].lower() or '.jpg'
+            shutil.copy2(src_img, osp.join(dst, name + ext))
+            qw, qx, qy, qz = cam['sensor2ego_rotation']
+            R = Quaternion(qw, qx, qy, qz).rotation_matrix
+            cams_json.append(dict(
+                name=name,
+                R=[[float(v) for v in row] for row in R],
+                t=[float(v) for v in cam['sensor2ego_translation']],
+                K=[[float(v) for v in row] for row in cam['cam_intrinsic']],
+                w=1600, h=900))
+        ann_boxes = np.asarray(info['ann_infos'][0], dtype=np.float64)
+        ann_labels = np.asarray(info['ann_infos'][1], dtype=np.int64)
+        gt = []
+        for b, l in zip(ann_boxes, ann_labels):
+            gt.append(dict(
+                x=round(float(b[0]), 3), y=round(float(b[1]), 3),
+                z=round(float(b[2] - 0.5 * b[5]), 3),
+                l=round(float(b[3]), 3), w=round(float(b[4]), 3),
+                h=round(float(b[5]), 3), yaw=round(float(b[6]), 4),
+                vx=round(float(b[7]), 3), vy=round(float(b[8]), 3),
+                cls=int(l)))
+        sem, mask = get_gt_occ(info, 128)
+        np.ascontiguousarray(sem, dtype=np.uint8).tofile(
+            osp.join(dst, 'occ_gt.bin'))
+        np.ascontiguousarray(mask, dtype=np.uint8).tofile(
+            osp.join(dst, 'occ_mask_camera.bin'))
+        frame_meta = dict(
+            token=token, scene=info['occ_path'].split('/')[-2],
+            dataset_index=int(idx), cams=cams_json, gt_boxes=gt,
+            occ_shape=[128, 128, 16], occ_x_range=[-25.6, 25.6],
+            occ_voxel=[0.4, 0.4, 0.4],
+            bev_range=[-25.6, 25.6], bev_out_size_factor=4)
+        with open(osp.join(dst, 'meta.json'), 'w') as f:
+            json.dump(frame_meta, f, indent=1)
+    print('Compilation data written under %s:' % root_abs)
+    print('  model      : %s' % dst_onnx)
+    print('  calibration: %s (%d frames, int32 index bins)' % (
+        calib_out, len(calib_indices)))
+    print('  frames     : %s (frames 1..%d, runtime FP32 bins + jpg/meta/occ gt)'
+          % (frames_out, len(calib_indices)))
+    return root_abs
 
 
 def main():
@@ -392,12 +508,12 @@ def main():
         calib_indices = select_calib_indices(dataset, args.num_calib_frames)
     print('Calibration/validation frames:', calib_indices, flush=True)
 
-    out_dir = osp.abspath(args.output_dir)
-    calib_dir = osp.join(out_dir, 'calibration')
-    runtime_dir = osp.join(out_dir, 'runtime')
-    os.makedirs(calib_dir, exist_ok=True)
-    os.makedirs(runtime_dir, exist_ok=True)
-    onnx_path = osp.join(out_dir, args.name + '.onnx')
+    onnx_path = osp.abspath(args.out_onnx)
+    os.makedirs(osp.dirname(onnx_path), exist_ok=True)
+    name = osp.splitext(osp.basename(onnx_path))[0]
+    val_dir = osp.abspath(osp.join('val', name))
+    os.makedirs(val_dir, exist_ok=True)
+    verify_log = osp.join(val_dir, 'export_%s.txt' % name)
 
     wrapper = R1OnnxWrapper(model).eval()
     n_all = wrapper.n_all
@@ -432,8 +548,6 @@ def main():
     print('interpolate calls:', [(tuple(a[2:]), tuple(b[2:])) for a, b in _interp_calls],
           flush=True)
 
-    # use a real frame with a complete geometry layout for tracing so that the
-    # traced graph runs on real values
     calib_data = {}
     for idx in calib_indices:
         data = dataset[idx]
@@ -445,14 +559,15 @@ def main():
 
     first_idx = calib_indices[0]
     img, rd, ends, rs, _ = calib_data[first_idx]
+    tmp_onnx = onnx_path + '.tmp'
     torch.onnx.export(
         wrapper,
         (torch.from_numpy(img), torch.from_numpy(rd),
          torch.from_numpy(ends), torch.from_numpy(rs)),
-        onnx_path + '.tmp', input_names=list(input_shapes.keys()),
+        tmp_onnx, input_names=list(input_shapes.keys()),
         output_names=OUTPUT_NAMES, opset_version=args.opset)
-    model_onnx = cleanup_onnx(onnx_path + '.tmp', onnx_path, _interp_calls)
-    os.remove(onnx_path + '.tmp')
+    model_onnx = cleanup_onnx(tmp_onnx, onnx_path, _interp_calls)
+    os.remove(tmp_onnx)
 
     ops = {}
     for n in model_onnx.graph.node:
@@ -464,63 +579,14 @@ def main():
     print('ONNX outputs:', [(o.name, [d.dim_value for d in o.type.tensor_type.shape.dim])
                             for o in model_onnx.graph.output])
 
-    # write calibration + runtime bins
-    dataset_lines = []
-    calib_meta = []
-    calib_txt = []
-    for k, idx in enumerate(calib_indices):
-        img, rd, ends, rs, stats = calib_data[idx]
-        cfg_dir = osp.join(calib_dir, '%04d' % k)
-        run_dir = osp.join(runtime_dir, '%04d' % k)
-        os.makedirs(cfg_dir, exist_ok=True)
-        os.makedirs(run_dir, exist_ok=True)
-        arrays = OrderedDict([('img', img), ('ranks_depth', rd),
-                              ('ends', ends), ('rank_starts', rs)])
-        paths = []
-        for name, arr in arrays.items():
-            p = osp.join(cfg_dir, name + '.bin')
-            arr.astype(input_dtypes[name], copy=False).tofile(p)
-            paths.append(p)
-            # ORTM inputs are always FP32 (int32 index values are exact in f32)
-            p_run = osp.join(run_dir, name + '.f32.bin')
-            arr.astype(np.float32).tofile(p_run)
-        dataset_lines.append(' '.join(paths))
-        info = dataset.data_infos[idx]
-        calib_meta.append(dict(
-            order=k, dataset_index=int(idx), token=info['token'],
-            scene=info['occ_path'].split('/')[-2], stats=stats,
-            calib_dir=cfg_dir, runtime_dir=run_dir))
-
-    dataset_path = osp.join(out_dir, 'dataset.txt')
-    with open(dataset_path, 'w') as f:
-        f.write('\n'.join(dataset_lines) + '\n')
-
-    # input_cfg.yml template for OMG (copy into the compilation app)
-    import yaml
-    input_cfg = OrderedDict(
-        quant=OrderedDict(
-            dataset=OrderedDict(
-                calib_path=dataset_path, quant_batch_size=1),
-            activation=OrderedDict(
-                algorithm='MaxMin', symmetric=False, quant_type='S8'),
-            weight=OrderedDict(
-                algorithm='MaxMin', quant_type='S8', per_channel=True)),
-        executor=OrderedDict(
-            enable_gpu=False,
-            cpu_settings=OrderedDict(thread_num=4)),
-        omg=OrderedDict(enable_split_model_by_batch=False),
-        inputs=[OrderedDict(
-            input_name=name, calib_type='Binary', input_type='Binary',
-            data_type='FP32', reverse_rgb_order=False,
-            data_layout='NCHW', shape=shape)
-            for name, shape in input_shapes.items()],
-    )
-    cfg_path = osp.join(out_dir, 'input_cfg.yml')
-    with open(cfg_path, 'w') as f:
-        yaml.safe_dump(json.loads(json.dumps(input_cfg)), f, sort_keys=False)
-
     # verification: PyTorch wrapper vs ONNXRuntime on every calibration frame
     validation_lines = []
+    validation_lines.append('checkpoint: %s' % args.checkpoint)
+    validation_lines.append('onnx: %s' % onnx_path)
+    validation_lines.append('inputs: %s' % list(input_shapes.items()))
+    validation_lines.append('outputs: %s' % OUTPUT_NAMES)
+    validation_lines.append('ops: %s' % sorted(ops.items(), key=lambda x: -x[1]))
+    validation_lines.append('calibration_frames: %s' % calib_indices)
     if not args.skip_verify:
         import onnxruntime as ort
         sess = ort.InferenceSession(
@@ -528,10 +594,6 @@ def main():
         sess_inputs = [i.name for i in sess.get_inputs()]
         if sess_inputs != list(input_shapes.keys()):
             raise RuntimeError('unexpected ort input order %s' % sess_inputs)
-        validation_lines.append('checkpoint: %s' % args.checkpoint)
-        validation_lines.append('onnx: %s' % onnx_path)
-        validation_lines.append('inputs: %s' % list(input_shapes.items()))
-        validation_lines.append('outputs: %s' % OUTPUT_NAMES)
         for k, idx in enumerate(calib_indices):
             img, rd, ends, rs, stats = calib_data[idx]
             feed = {'img': img, 'ranks_depth': rd, 'ends': ends,
@@ -599,27 +661,25 @@ def main():
         except Exception as e:  # pragma: no cover
             validation_lines.append('wrapper_vs_model skipped: %r' % e)
         validation_lines.append('validation_passed=True')
-        with open(osp.join(out_dir, 'validation.txt'), 'w') as f:
-            f.write('\n'.join(validation_lines) + '\n')
+    else:
+        validation_lines.append('validation_skipped=True')
+    with open(verify_log, 'w') as f:
+        f.write('\n'.join(validation_lines) + '\n')
 
-    meta = OrderedDict(
-        config=osp.abspath(args.config),
-        checkpoint=osp.abspath(args.checkpoint),
-        onnx=onnx_path, opset=args.opset,
-        inputs=OrderedDict((k, dict(shape=v, dtype=str(input_dtypes[k])))
-                           for k, v in input_shapes.items()),
-        outputs=OUTPUT_NAMES,
-        n_cap=args.n_cap, v_cap=args.v_cap, n_all=n_all,
-        grid=dict(x=wrapper.bev_x, y=wrapper.bev_y, z=wrapper.bev_z,
-                  depth=wrapper.depth_bins, feat_h=wrapper.feat_h,
-                  feat_w=wrapper.feat_w),
-        ops=ops,
-        calibration_frames=calib_meta,
-        elapsed_seconds=round(time.time() - t0, 1),
-    )
-    with open(osp.join(out_dir, 'export_meta.json'), 'w') as f:
-        json.dump(meta, f, indent=2, ensure_ascii=False)
-    print('Export finished in %.1fs -> %s' % (time.time() - t0, out_dir))
+    compile_root = write_compile_data(
+        args.compile_data_root, onnx_path, dataset, calib_indices,
+        calib_data, input_dtypes)
+
+    print('\n================ EXPORT RESULT ================')
+    print('onnx              : %s' % onnx_path)
+    print('verify log        : %s' % verify_log)
+    if compile_root:
+        print('compilation data  : %s' % compile_root)
+    print('inputs            : %s' % [(k, v) for k, v in input_shapes.items()])
+    print('outputs           : %s' % OUTPUT_NAMES)
+    print('ops               : %d' % sum(ops.values()))
+    print('elapsed           : %.1fs' % (time.time() - t0))
+    print('===============================================')
 
 
 if __name__ == '__main__':

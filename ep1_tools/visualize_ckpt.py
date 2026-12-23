@@ -73,12 +73,17 @@ BEV_CORNER_IDX = [0, 3, 7, 4]
 
 def parse_args():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--config', default='configs/ep1/r1.py')
-    parser.add_argument('--checkpoint', default='ckpts/r1.pth')
+    parser.add_argument('config', nargs='?', default='configs/ep1/r1.py',
+                        help='config path (default: configs/ep1/r1.py)')
+    parser.add_argument('checkpoint', nargs='?', default='ckpt/r1.pth',
+                        help='checkpoint path (default: ckpt/r1.pth)')
+    parser.add_argument('out_html', nargs='?', default=None,
+                        help='output html '
+                             '(default: val/<checkpoint name>/visualize_<name>.html, '
+                             'e.g. val/r1/visualize_r1.html)')
     parser.add_argument('--scenes', nargs='*', default=None,
                         help='scene names (e.g. scene-0095 scene-0103); '
                              'default: scene-0095 and scene-0103 if present')
-    parser.add_argument('--out', default='ep1_tools/results/visualize_r1.html')
     parser.add_argument('--threshold', type=float, default=0.30)
     parser.add_argument('--image-width', type=int, default=416,
                         help='width of embedded camera JPEGs (16:9)')
@@ -860,7 +865,11 @@ def main():
     html = html.replace('%%BEV_IDX%%', json.dumps(BEV_CORNER_IDX))
     html = html.replace('%%DATA%%', data_json)
 
-    out_path = osp.abspath(args.out)
+    out_path = args.out_html
+    if out_path is None:
+        name = osp.splitext(osp.basename(args.checkpoint))[0]
+        out_path = osp.join('val', name, 'visualize_%s.html' % name)
+    out_path = osp.abspath(out_path)
     os.makedirs(osp.dirname(out_path), exist_ok=True)
     with open(out_path, 'w', encoding='utf-8') as f:
         f.write(html)

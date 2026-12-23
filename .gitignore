@@ -5,6 +5,7 @@ __pycache__/
 *.ipynb
 
 onnx/
+val/
 
 # C extensions
 *.so
