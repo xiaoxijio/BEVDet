@@ -1,4 +1,4 @@
-# ep1：BEVDet(det) + FlashOCC(occ) 单帧联合模型（r1.py 基线 + r2~r7 改进变体）
+# ep1：BEVDet(det) + FlashOCC(occ) 单帧联合模型（r1.py 基线 + r2~r8 改进变体）
 
 本目录把两个优化后的 ONNX 合并成一个训练配置：
 
@@ -8,8 +8,8 @@
 目标模型单输入（`img [B*6, 3, 256, 704]`）同时输出 6 个检测图和 1 个 18 类占用预测，
 共享 **EfficientNetB0HZ backbone + CustomFPN + LSS view transformer + BEV encoder**。
 
-目录内训练配置：`r1.py` 为基线；`r2.py`~`r7.py` 为在 r1 基础上每次只改一处的
-精度改进消融配置（详见第 7 节）。
+目录内训练配置：`r1.py` 为基线；`r2.py`~`r8.py` 为在 r1 基础上每次只改一处的
+精度/增广改进消融配置（详见第 7、8 节）。
 
 | 文件 | 说明 |
 | --- | --- |
@@ -20,6 +20,7 @@
 | `r5.py` | 图像 neck 的 lateral 1×1 后加 3×3 Conv 残差 |
 | `r6.py` | 图像 neck `out_channels` 256→320（`depth_net` 输入通道同步 320） |
 | `r7.py` | 增加 LiDAR 深度监督 BCE（仅训练 loss，不改推理结构） |
+| `r8.py` | 仅数据增广：`BEVAug` 新增 occupancy 体素 GT 的旋转/缩放/翻转重采样，恢复 BEV 旋转 ±22.5°、缩放 0.95~1.05 的检测+占用联合训练 |
 
 ## 0. r1.py 的 voxel pooling 说明（BEVPoolv2 标准算子版）
 
@@ -44,19 +45,6 @@
   动态重算投影坐标和 ranks，**支持不固定外参（相机内参、外参、图像增广、
   BEV 增广逐帧变化）**；只有 `accelerate=True` 才会缓存第一批的 ranks，那只
   适用于固定几何/无增广。
-- **实测结论**：r1 优化前慢在 `cumsum(dim=0)`（B=8 时 pooling 前向+反向
-  ~400ms），优化后降到 ~64ms。4 卡 DDP 实测（含 EMA 与 grad clip 稳态
-  timing，4×vGPU-32GB）：
-
-  | 配置 | 单卡 batch | 单步耗时 | 总吞吐 | torch 峰值显存 | 备注 |
-  | --- | --- | --- | --- | --- | --- |
-  | r1（优化前） | 8 | 1.055s | 30.3 samples/s | 11.1GB | 原实现 cumsum(dim=0) 很慢 |
-  | r1（优化前） | 16 | 2.115s | 30.3 samples/s | 21.8GB | 增大 batch 无收益 |
-  | r1（优化后） | 8 | 0.799s | 40.1 samples/s | 11.3GB | pooling fwd+bwd 400→64ms |
-  | **r1（优化后）** | **16** | **1.426s** | **44.9 samples/s** | **22.0GB** | **当前默认配置** |
-
-  一个 epoch ≈ 1931 iters，约 46 分钟/epoch（20 epochs ≈ 15.3h）；实际训练
-  稳态单步约 1.2s（约 52 samples/s）。
 
 ## 1. 两个 ONNX 的实际差异（重要）
 
@@ -150,10 +138,15 @@ ONNX 导出时 BN 已折叠进前一层 Conv 的 `W' = W·γ/√(var+ε)`、`b' 
 ## 3. 训练设置与设计取舍
 
 - **CBGS**：保留 `CBGSDataset` 类别均衡采样（`data.train.type='CBGSDataset'`）。
-- **BEV 数据增广**：`bda_aug_conf` 关闭旋转/缩放（`rot_lim=(0, 0)`、`scale_lim=(1, 1)`），
-  只保留 `flip_dx/flip_dy=0.5` 和图像增广（`PrepareImageInputs` 的 resize/rot/flip）。
-  原因：占用 GT 是 3D 体素标签，`BEVAug` 只能正确翻转它，无法跟随 BEV 旋转/缩放；
-  FlashOCC 官方优化配置也是同样做法。若强行开启 rot/scale 会导致 occ 监督错位。
+- **BEV 数据增广**：r1（以及 r2~r7 变体）的 `bda_aug_conf` 关闭旋转/缩放
+  （`rot_lim=(0, 0)`、`scale_lim=(1, 1)`），只保留 `flip_dx/flip_dy=0.5` 和
+  图像增广（`PrepareImageInputs` 的 resize/rot/flip）。原因：占用 GT 是离散
+  3D 体素标签，`BEVAug` 原先只实现了翻转，直接开启 BEV 旋转/缩放会导致
+  occupancy 监督错位（FlashOCC 官方优化配置也是同样做法）。
+  **r8 已补齐 occ 旋转/缩放重采样**：`BEVAug` 新增 `occ_rot_scale=True` 时，
+  对 `voxel_semantics / mask_lidar / mask_camera` 做与检测框相同 bda 的 XY
+  最近邻逆映射并中心裁剪；`r8.py` 联合开启 `rot_lim=(-22.5, 22.5)`、
+  `scale_lim=(0.95, 1.05)`，详见第 7.1 节和第 8 节。
 - **不启用 depth 监督**：两个 ONNX 权重均未用显式 LiDAR depth loss 训练；先把 depth 分支作为
   view transformer 的内部概率自由学习即可，省去每个样本的 LiDAR 读取与投影开销。
   后续如需提升，可复用仓库里的 `PointToMultiViewDepth`，在现有 `depth_net` 的深度 softmax
@@ -216,26 +209,31 @@ bash tools/dist_train.sh configs/ep1/r1.py 4 --work-dir work_dirs/ep1_r1
 - **可视化**：`ep1_tools/visualize_ckpt.py`（说明：`ep1_tools/README_visualize.md`）。
   `python ep1_tools/visualize_ckpt.py configs/ep1/r1.py ckpt/r1.pth val/r1/visualize_r1.html`
   生成离线 HTML 回放页（6 相机 3D 框 + BEV 检测 + 占用预测/真值 + 阈值/播放控制）。
-- **导出 ONNX**：`ep1_tools/export_onnx.py`（说明：`ep1_tools/README_export.md`）。
+- **导出 ONNX（v2 分块体素池化接口）**：`ep1_tools/export_onnx.py`（说明：`ep1_tools/README_export.md`）。
   `python ep1_tools/export_onnx.py configs/ep1/r1.py ckpt/r1.pth onnx/r1.onnx`
-  输入 `img [6,3,256,704]` + 3 个动态几何索引输入（`ranks_depth/ends/rank_starts`），
-  输出 6 个检测头 + `occ [1,288,128,128]`（occ 分支含中心 64×64 裁剪 + 双线性上采样 128×128）；静态 shape、193 个算子全部 LQ560ProV200 NPU Supported；默认 `N_CAP=184320 / V_CAP=13312`；occ 图内 ArgMax 压缩为 int32 `[1,16,128,128]` 标签输出。
+  输入 4 个：`img [6,3,256,704]`、`ranks_depth/ranks_feat [263936]`、`chunk_voxel [16496]`
+  （CHUNK_SIZE=16, CHUNK_CAP=16496）；输出 6 个检测头 + `occ_logits [1,16,18,128,128]`
+  （float32，OMG 编译配置转为 Quantized UINT8，板端 CPU argmax）。ONNX 共 190 算子全部
+  LQ560ProV200 NPU Supported；分块体素池化消除了旧版全长 CumSum（板端 54ms 且量化尺度
+  87.9 破坏 INT8 精度）。
   `onnx/r1.onnx` 只放模型文件；校验记录写 `val/r1/export_r1.txt`；校准/帧数据由脚本直接写入
   `../Compilation/data/model/BEVDet/r1.onnx`、`../Compilation/data/BEVDet/calibration/` 与 `frames/`。
-- **编译部署**：`/home/fjm/tong/Compilation/app/BEVDet`（参考官方
-  `app/vision_bev/mod/bevdet`、`app/vision_occ/flashocc`、`app/sparse`）。
-  OMG 编译生成 `tmp_models/BEVDet.ortm`；`bash 05_inference.sh` 在 `results/r1/<UTC>_perf_<rand>/summary.txt` 归档单核估算与 `PC process wall time`（新 r1：约 4.3 s PC 墙钟，16.56 fps / 约 60.40 ms/帧；结果按模型版本分目录，后续 r2/r3 分别归档到 `results/r2/`、`results/r3/`）；
-  C++ 检测/占用解码 + OpenCV 可视化程序 `sample_bevdet_occ`。
-  （`data/BEVDet/calibration/dataset.txt` 与 `app/BEVDet/input_cfg.yml` 由 `02_preprocess.sh`/`00_init.sh` 生成。）
+- **编译部署**：`/home/fjm/tong/Compilation/app/BEVDet`（说明：该目录 `README.md`）。
+  OMG 编译生成 `tmp_models/BEVDet.ortm`（23,767,829 字节，190 ops 全支持）；`bash 05_inference.sh`
+  归档 PC 仿真估算到 `results/<tag>/latest/summary.txt`（v2：约 3.8 s PC 墙钟，16.06 fps /
+  62.28 ms/帧单核估算，仅作趋势参考）。板端部署工程见
+  `sdk/main/component/media/npu/samples/app/BEVDet`（v2 异步双缓冲 + 半分辨率预处理 +
+  分块池化，板端实测纯 NPU 执行 75.7ms、稳态流水线约 78–80ms/帧，README 见该目录）。
 
-## 7. 精度改进变体配置（r2 ~ r7）
+## 7. 精度/增广改进变体配置（r2 ~ r8）
 
 > 所有变体都在 `r1.py` 基础上**只改一处**（`_base_ = ['./r1.py']`），
 > 所有变体继承 r1 的新几何：BEVDet 全范围 `±51.2m / 0.8m`（128×128）、
 > depth 59 bins，occ 从共享 BEV 中心裁 `±25.6m` 再上采样 128×128；
-> 保留 CBGS；按约定暂不做 occ loss 增强/数据增广改动。
-> 新增结构全部保持**无 BN + 标准算子**（Conv/ReLU/Add/Mul/Resize/MaxPool），
-> 对 NPU 编译/导出友好。
+> 保留 CBGS；r2~r7 按原约定不改 occ loss/数据增广，r8 仅新增 occupancy
+> 体素 GT 的旋转/缩放/翻转重采样，使检测与占用可联合开启完整 BEV 增广。
+> 新增结构/增广全部保持**无 BN + 标准算子**，对 NPU 编译/导出友好；
+> r8 只改训练数据增广，不改变模型结构和推理计算图。
 
 | 配置 | 改动部位 | 改动内容 | 可变参数 | 参数量 | 初始化权重 |
 | --- | --- | --- | --- | --- | --- |
@@ -246,6 +244,7 @@ bash tools/dist_train.sh configs/ep1/r1.py 4 --work-dir work_dirs/ep1_r1
 | `r5.py` | 图像 neck | 每个 lateral 1×1 卷积后加 1 个零初始化 3×3 Conv 残差 | — | 19.45M | `ckpts/ep1_r1_to_r5.pth` |
 | `r6.py` | 图像 neck + view transformer | `img_neck.out_channels` 256→320，`depth_net` 输入通道 256→320 | `out_channels` | 18.70M | `ckpts/ep1_r1_to_r6.pth` |
 | `r7.py` | 训练（仅 loss） | 增加 LiDAR 深度监督 BCE（`depth_loss_weight=1.0`） | `depth_loss_weight` | 18.27M | `ckpts/ep1_r1_to_r7.pth` |
+| `r8.py` | 数据增广（检测+占用联合训练） | `BEVAug` 新增 occ 体素 GT 的 XY 旋转/缩放/翻转重采样（完整 200×200 GT 变换后中心裁剪 128）；恢复 BEV 旋转 ±22.5°、缩放 0.95~1.05 | `occ_rot_scale`、`occ_crop_size`、`occ_voxel_size` | 18.27M | `ckpts/ep1_r1_to_r8.pth` |
 
 ### 7.1 各变体说明
 
@@ -323,9 +322,37 @@ bash tools/dist_train.sh configs/ep1/r1.py 4 --work-dir work_dirs/ep1_r1
   深度 loss 权重 `model.depth_loss_weight` 可按训练情况调整（BEVDepth 默认
   loss_depth_weight=3.0，这里初始取 1.0 做消融）。
 
+**r8.py：恢复 BEV 旋转/缩放增广的联合训练（修改 `loading.py` 的 `BEVAug`，仅数据增广）**
+
+- 背景：r1 为匹配占用体素 GT 关掉了 BEV 旋转/缩放（只保留翻转），导致检测
+  mAP 平台期低于官方 BEVDet（官方使用 rot ±22.5°、scale 0.95~1.05）。r8 在
+  `BEVAug` 中补齐占用体素标签的同款变换，使检测和占用可以一起开启完整 BEV 增广。
+- 实现（`mmdet3d/datasets/pipelines/loading.py`）：
+  - `BEVAug.__init__` 新增 `occ_rot_scale=False, occ_crop_size=128,
+    occ_voxel_size=0.4`，默认 `False` 时保持 r1~r7 的“只翻转”路径完全不变；
+  - 开启 `occ_rot_scale=True` 后，`voxel_semantics / mask_lidar / mask_camera`
+    全部按 bda 逆映射做最近邻 XY 重采样（`p = R^-1 (q - t)`），z 高度索引不变；
+    映射到原始 GT 范围外时语义填 `255`（ignore_index）、mask 置 0；
+  - 坐标约定（经 LiDAR 点投影校验）：occupancy GT 原始数组 `(200,200,16)`
+    覆盖 ±40m@0.4m，`axis0 = ego x`、`axis1 = ego y`、`axis2 = z`；网格索引
+    `i` 的格心为 `(i + 0.5 - N/2) * 0.4m`。先对完整 200×200 GT 做逆映射再
+    在增强坐标系中心裁剪 128×128（±25.6m），避免先裁剪导致旋转后从中心外
+    进入视野的区域丢失；
+  - 纯翻转时新实现与旧 `[::-1]` 逐元素完全等价；旋转/缩放时与检测框/点云的
+    `bda` 几何严格一致（详细推导和测试见第 8 节）。
+- 配置：`bda_aug_conf` 为 `rot_lim=(-22.5, 22.5)`、`scale_lim=(0.95, 1.05)`、
+  `flip_dx/flip_dy=0.5`；`train_pipeline` 使用完整 GT
+  `LoadOccGTFromFile(crop_size=None)` + `BEVAug(..., occ_rot_scale=True,
+  occ_crop_size=128, occ_voxel_size=0.4)`，输出仍为 `128×128×16`，后续
+  loss/模型/导出接口与 r1 完全一致。
+- 初始化与训练：模型结构、损失（det+occ）、CBGS 均与 r1 相同；默认从 r1
+  最终权重 warm-start 微调 5 epoch，第 5 个 epoch 学习率降为 0.1x（与 r2~r7
+  一致），初始化权重 `ckpts/ep1_r1_to_r8.pth`。r8 只改训练数据增广，推理图
+  与 r1 相同，后续导出/编译/板端部署直接沿用 r1 流程加载 r8 权重即可。
+
 ### 7.2 初始化权重生成与训练命令（从 r1 最终训练结果 warm-start）
 
-**推荐做法：r2~r7 都直接从 r1 训练完成后的最终 checkpoint warm-start 微调**，
+**推荐做法：r2~r8 都直接从 r1 训练完成后的最终 checkpoint warm-start 微调**，
 不需要再从两个 ONNX 的初始化权重重新训 20 个 epoch。r1 的最终权重已经过
 20 epoch（det+occ 联合）训练，把它作为基座可以：
 
@@ -335,7 +362,9 @@ bash tools/dist_train.sh configs/ep1/r1.py 4 --work-dir work_dirs/ep1_r1
 - r2 的残差 BiFPN：主路径 `lateral_convs` / `fpn_convs.0` 直接复制 r1
   权重，BiFPN 分支节点使用默认初始化，`out_proj` 零初始化，初始 forward
   与 r1 逐位一致；
-- r7 结构不变，直接复制 r1 权重后加深度监督继续微调。
+- r7 结构不变，直接复制 r1 权重后加深度监督继续微调；
+- r8 结构不变，直接复制 r1 权重（176 keys 全部同名同形状），在开启完整
+  BEV 旋转/缩放增广的数据上继续联合微调。
 
 r1 训练完成后（当前仍在训练），按下面命令生成各变体的 warm-start 权重
 （`--base-ckpt` 指向 r1 最终 checkpoint，可用 `work_dirs/ep1_r1/epoch_20.pth`
@@ -344,7 +373,7 @@ r1 训练完成后（当前仍在训练），按下面命令生成各变体的 w
 ```bash
 # r1 训练完成后执行（示例用 epoch_20.pth，优先可用 latest.pth）
 R1_CKPT=work_dirs/ep1_r1/epoch_20.pth
-for i in 2 3 4 5 6 7; do
+for i in 2 3 4 5 6 7 8; do
   python tools/build_ep1_variant_ckpt.py configs/ep1/r$i.py \
       --base-ckpt $R1_CKPT --out ckpts/ep1_r1_to_r$i.pth
 done
@@ -388,14 +417,20 @@ bash tools/dist_train.sh configs/ep1/r5.py 4 --work-dir work_dirs/ep1_r5
 bash tools/dist_train.sh configs/ep1/r6.py 4 --work-dir work_dirs/ep1_r6
 # r7 深度监督
 bash tools/dist_train.sh configs/ep1/r7.py 4 --work-dir work_dirs/ep1_r7
+# r8 旋转/缩放增广联合训练
+bash tools/dist_train.sh configs/ep1/r8.py 4 --work-dir work_dirs/ep1_r8
 ```
+
+> 说明：服务器上 `ckpts/ep1_r1_to_r8.pth` 已从 r1 `epoch_20.pth` 生成；
+> r8 未加入当前正在运行的 r2~r7 自动队列，需要单独启动上面的命令（或等队列
+> 结束后再跑）。r8 的模型/推理图与 r1 完全相同，只改变训练时的增广。
 
 ### 7.3 已验证结果（CPU，FP32）
 
 - 所有配置可被 mmcv `Config.fromfile` 正确继承解析并 `build_model` 成功；
 - r2~r6 变体初始化权重经 `model.init_weights()` + `load_checkpoint` 成功加载，
   零初始化项均为 0，r6 嵌入检查（前 256 通道/输入与基础一致、新增通道为 0）
-  通过；
+  通过；r8（结构与 r1 相同）176 keys 全部复制，strict load 通过；
 - 初始 forward_dummy 与 r1 对比（同一随机输入 B=1、6 相机）：
 
   | 配置 | 输出与 r1 maxdiff | 说明 |
@@ -405,9 +440,15 @@ bash tools/dist_train.sh configs/ep1/r7.py 4 --work-dir work_dirs/ep1_r7
   | r5 | 0.0 | lateral 残差恒等，逐位一致 |
   | r6 | 5.7e-6 | 多 64 个零通道导致的卷积累加顺序差异 |
   | r2 | 0.0 | 残差 BiFPN 改造后 `out_proj` 零初始化，初始与 r1 逐位一致 |
+  | r8 | 0.0 | 结构与权重同 r1，仅训练增广不同，初始/推理完全一致 |
 - r7：真实训练集单个样本 pipeline 正常输出 `gt_depth [6,256,704]`
   （样本内约 1.57 万非零像素），collate 后 `[B,6,256,704]`；合成的
   depth softmax 与 gt_depth 调用 `get_depth_loss` 返回有限标量。
+- r8：完整 200×200 GT 输入下输出 `voxel_semantics/mask_lidar/mask_camera`
+  均为 `(128,128,16)`；identity/水平翻转/垂直翻转/双向翻转到新重采样结果与
+  旧 `[::-1]` 实现逐元素完全一致；旋转/缩放合成单点标记精确落到 `q=R p`
+  对应网格；真实增强样本中检测框中心附近 occ 类别对齐；含 255 ignore 标签
+  的 occ loss 计算正常（详见第 8 节）。
 
 
 ### 7.4 r2 首轮训练问题记录与修复
@@ -440,3 +481,108 @@ bash tools/dist_train.sh configs/ep1/r7.py 4 --work-dir work_dirs/ep1_r7
 - `tools/retrain_r2_fixed.sh` 会自动等待 r2~r7 队列全部结束后，归档旧
   `work_dirs/ep1_r2`（→ `work_dirs/ep1_r2_badinit_<时间戳>`）并重训修复后的
   r2 到 `work_dirs/ep1_r2`，日志在 `work_dirs/ep1_r2_retrain.log`。
+
+## 8. r8 旋转/缩放增广实现细节与验证
+
+### 8.1 occupancy GT 坐标约定
+
+- `gts` 中 `labels.npz` 的 `semantics / mask_lidar / mask_camera` 形状为
+  `(200, 200, 16)`，XY 体素 0.4m，覆盖 `[-40m, 40m] × [-40m, 40m]`；
+- 经 LiDAR 点投影校验（`mask_lidar` 命中率），数组轴约定为：
+  `axis0 = ego x`（向前），`axis1 = ego y`（向左），`axis2 = z`；
+  网格索引 `i` 的格心坐标为 `(i + 0.5 - N/2) * 0.4m`（`N=200`）；
+- 共享 BEV 特征为 128×128@0.8m（±51.2m），occ 分支中心裁 64×64（±25.6m）
+  双线性上采样到 128×128 后送入 `BEVOCCHead2D`；对应 occ GT 中心裁剪
+  `[36:164]` 得到 128×128@0.4m（±25.6m），其格心坐标与原始完整网格一致
+  （即 `(j + 0.5 - 64) * 0.4m`）。
+
+### 8.2 BEVAug 的 occ 体素重采样实现（`loading.py`）
+
+`BEVAug` 新增参数（默认关闭，保持 r1~r7 原有“只翻转”分支完全不变）：
+
+```python
+BEVAug(bda_aug_conf, classes, is_train=True,
+       occ_rot_scale=False, occ_crop_size=128, occ_voxel_size=0.4)
+```
+
+开启 `occ_rot_scale=True` 时（r8 配置）：
+
+- 检测框与点云的 bda 为 `q = R @ p + t`，其中 `R = bda_rot[:2, :2]` 包含
+  旋转、缩放、翻转，`t = tran_bda[:2]`；视图变换器同样把点云按该 bda 投影，
+  因此增强后的 BEV 特征位于 `q` 坐标系；
+- 对增强后在中心裁剪范围内的每个目标格心 `q`，用逆映射
+  `p = R^-1 (q - t)` 回到原始 ego 坐标，再在完整 200×200 GT 上取最近邻：
+  `old_index = floor(p / 0.4 + N / 2)`；按 `(X, Y, Z)` 展平索引
+  `ix * N + iy` 一次性 gather 三个数组（Z 方向不旋转不缩放，保持高度索引）；
+- 先对完整 200×200 GT 逆映射再中心裁剪 128×128，保证旋转后从 ±25.6m 外
+  进入中心视野的区域仍能取到正确标签（不会把原 GT 提前裁剪造成错标）；
+- 映射到完整 ±40m 范围外的体素（r8 默认 rot ±22.5°、scale 0.95~1.05 时
+  理论上不会出现）语义填 `255`（`ignore_index`）、`mask_lidar/mask_camera`
+  置 0；支持 `tran_bda` 平移；
+- 纯翻转（`rot=0, scale=1, flip_dx/flip_dy`）时，该逆映射结果与旧实现
+  `[::-1]` / `[:, ::-1]` 逐元素完全一致。
+
+r8 的 `train_pipeline` 顺序：
+
+```python
+LoadOccGTFromFile(crop_size=None)          # 加载完整 200x200x16
+BEVAug(bda_aug_conf=..., occ_rot_scale=True,
+       occ_crop_size=128, occ_voxel_size=0.4)  # 变换 + 中心裁剪 128x128x16
+```
+
+`bda_aug_conf` 为 `rot_lim=(-22.5, 22.5)`、`scale_lim=(0.95, 1.05)`、
+`flip_dx_ratio=0.5`、`flip_dy_ratio=0.5`。其余 pipeline
+（LoadAnnotations / ObjectRangeFilter / CBGS 等）、模型结构、loss、导出接口
+与 r1 完全一致。
+
+### 8.3 r8 配置、初始化权重与训练/验证命令
+
+- 配置：`configs/ep1/r8.py`（`_base_ = ['./r1.py']`）；
+- 初始化权重：`ckpts/ep1_r1_to_r8.pth`（由
+  `tools/build_ep1_variant_ckpt.py configs/ep1/r8.py --base-ckpt
+  work_dirs/ep1_r1/epoch_20.pth --out ckpts/ep1_r1_to_r8.pth` 生成，
+  176 keys 全部同名同形状复制，strict load 通过）；服务器上已生成；
+- 训练计划：5 epoch，lr=2e-4，第 5 epoch 降到 2e-5（`lr_config step=[4]`），
+  与 r2~r7 一致；可按需要增加 `max_epochs` 或降低学习率做更长训练。
+
+```bash
+# 训练（4 卡，bevdet 环境；r8 未加入正在运行的 r2~r7 队列，可单独提交）
+bash tools/dist_train.sh configs/ep1/r8.py 4 --work-dir work_dirs/ep1_r8
+
+# 验证（检测 mAP/NDS + occ mIoU，命令同 r1）
+python ep1_tools/validate_ckpt.py configs/ep1/r8.py \
+    work_dirs/ep1_r8/epoch_5_ema.pth val/ep1_r8/
+```
+
+> r8 只改变训练数据增广，不改变模型结构和推理计算图；推理/导出/编译/板端
+> 部署直接沿用 r1 流程加载 r8 权重即可，无需修改部署侧模型接口。
+
+### 8.4 验证记录
+
+- `Config.fromfile('configs/ep1/r8.py')` 继承解析正常：train pipeline 的
+  `LoadOccGTFromFile` 为完整 GT、`BEVAug` 为 `occ_rot_scale=True`；
+  r1 配置的 `BEVAug` 参数不变；
+- 真实样本完整 GT 上，identity / flip_dx / flip_dy / 双向翻转四种情况，新
+  `_transform_occ_voxels` 输出与旧 `[::-1]` 结果逐元素 max error 均为 0，
+  输出 shape `(128,128,16)`、dtype `uint8`；
+- 合成单点标记测试（源网格单个 car/非空体素）：
+  - rot 90°、scale 1.0 → 输出格 `(55,69)`；
+  - rot 30°、scale 1.0 → `(64,74)`；
+  - rot -22.5°、scale 1.05 → `(72,70)`；
+  - rot 15°、scale 0.95 → `(66,73)`；
+  均与 `q = R @ p` 的目标格心/索引完全一致；
+- 真实增强样本（含随机旋转/缩放/翻转）中，变换后的检测框中心附近 27/27
+  个框都能在对应位置的 occ 类别中找到匹配类别，确认检测框/特征/occ GT
+  三者几何一致；
+- `voxel_semantics` 含 `255` ignore 标签且对应 mask=0 时，`BEVOCCHead2D.loss`
+  正常返回有限 loss；
+- r8 数据集单样本 pipeline 耗时约 0.4s，输出 `voxel_semantics/mask_lidar/
+  mask_camera` 均为 `(128,128,16)`；r1 数据集 pipeline 输出仍为
+  `(128,128,16)`，旧行为未受影响；
+- `ckpts/ep1_r1_to_r8.pth` strict load 通过；r8 模型结构与 r1 完全一致，
+  初始/推理 forward 与 r1 相同。
+
+> 后续 ep3 时序模型若也要开启旋转/缩放，只需把 ep3 的 `bda_aug_conf` 改为
+> r8 参数，并将 `LoadOccGTFromFile` 改为 `crop_size=None`、`BEVAug` 增加
+> `occ_rot_scale=True, occ_crop_size=128, occ_voxel_size=0.4`；时序 warp
+> 公式 `M = G @ T @ G^-1` 已通用支持 bda 中的旋转/缩放/翻转。

@@ -1194,10 +1194,26 @@ class LoadAnnotations(object):
 @PIPELINES.register_module()
 class BEVAug(object):
 
-    def __init__(self, bda_aug_conf, classes, is_train=True):
+    def __init__(self, bda_aug_conf, classes, is_train=True, occ_rot_scale=False,
+                 occ_crop_size=128, occ_voxel_size=0.4):
+        """参数：
+            bda_aug_conf (dict): BEV 数据增广配置（旋转/缩放/翻转/平移）。
+            classes (list[str]): 检测类别名。
+            is_train (bool): 是否训练阶段（验证时不做 bda 增广）。
+            occ_rot_scale (bool): 是否对 occupancy 体素 GT 做与 bda 一致的
+                XY 旋转/缩放/翻转重采样并中心裁剪（r8 使用）。默认 False，
+                保持 ep1/r1-r7 原有的“只翻转载荷 GT、裁剪在 LoadOccGTFromFile
+                中完成”的行为。
+            occ_crop_size (int): occ_rot_scale=True 时，从增强后的体素 GT 中心
+                裁剪出的 XY 边长（128 对应 128x128@0.4m，±25.6m）。
+            occ_voxel_size (float): occupancy GT 的 XY 体素分辨率（米，0.4）。
+        """
         self.bda_aug_conf = bda_aug_conf
         self.is_train = is_train
         self.classes = classes
+        self.occ_rot_scale = occ_rot_scale
+        self.occ_crop_size = occ_crop_size
+        self.occ_voxel_size = occ_voxel_size
 
     def sample_bda_augmentation(self):
         """Generate bda augmentation values based on bda_config."""
@@ -1249,6 +1265,85 @@ class BEVAug(object):
             gt_boxes[:, :3] = gt_boxes[:, :3] + tran_bda
         return gt_boxes, rot_mat
 
+    def _transform_occ_voxels(self, semantics, mask_lidar, mask_camera,
+                              bda_rot, tran_bda):
+        """按 bda 对 occupancy 体素 GT 做 XY 平面逆映射重采样并中心裁剪。
+
+        occupancy GT 原始数组形状为 (N, N, Dz)，坐标约定（经 LiDAR 点投影
+        校验）：第一轴为 ego x（向前），第二轴为 ego y（向左），XY 体素
+        0.4m，完整 N=200 覆盖 [-40m, 40m]×[-40m, 40m]，索引 i 的格心为
+        (i + 0.5 - N/2) * 0.4m。
+
+        bda 将原始 ego 坐标 p 变换到增强后坐标 q：q = R @ p + t
+        （R 为 bda_rot[:2,:2]，含旋转、缩放、翻转），因此对增强后坐标系中
+        中心裁剪的每个目标网格格心 q，要反向采样原始 GT 中 p = R^-1 (q - t)
+        处的最近邻体素。z 方向不旋转不缩放，保持原高度索引。
+
+        输入为完整 200x200x16 GT（LoadOccGTFromFile 不裁剪），输出为
+        occ_crop_size x occ_crop_size x Dz 的裁剪标签与掩码；映射到原始范围
+        之外的体素语义填 ignore_index=255、掩码置 0。
+        """
+        semantics = np.asarray(semantics)
+        mask_lidar = np.asarray(mask_lidar)
+        mask_camera = np.asarray(mask_camera)
+        if semantics.ndim != 3:
+            raise ValueError(
+                'occ_rot_scale 需要 3D voxel GT (X,Y,Z)，实际 shape=%s'
+                % (semantics.shape,))
+        src_nx, src_ny, dz = semantics.shape
+        if src_nx != src_ny:
+            raise ValueError(
+                'occ_rot_scale 需要方形 XY 网格，实际 shape=%s'
+                % (semantics.shape,))
+        if (mask_lidar.shape != semantics.shape
+                or mask_camera.shape != semantics.shape):
+            raise ValueError(
+                'mask_lidar/mask_camera shape 与 voxel_semantics 不一致: '
+                '%s/%s vs %s' % (mask_lidar.shape, mask_camera.shape,
+                                 semantics.shape))
+        src_n = int(src_nx)
+        cs = int(self.occ_crop_size)
+        res = float(self.occ_voxel_size)
+        if cs <= 0 or cs > src_n:
+            raise ValueError(
+                'occ_crop_size=%d 非法（源网格边长 %d）' % (cs, src_n))
+
+        if isinstance(bda_rot, torch.Tensor):
+            R = bda_rot.detach().cpu().numpy().astype(np.float64)[:2, :2]
+        else:
+            R = np.asarray(bda_rot, dtype=np.float64)[:2, :2]
+        t = np.asarray(tran_bda, dtype=np.float64).reshape(-1)[:2]
+        inv_R = np.linalg.inv(R)
+
+        # 目标裁剪网格在增强后坐标系中的格心坐标（米）
+        centers = (np.arange(cs, dtype=np.float64) + 0.5 - cs / 2.0) * res
+        qx, qy = np.meshgrid(centers, centers, indexing='ij')
+        dx = qx - t[0]
+        dy = qy - t[1]
+        px = inv_R[0, 0] * dx + inv_R[0, 1] * dy
+        py = inv_R[1, 0] * dx + inv_R[1, 1] * dy
+
+        # 源网格格心 -> 最近邻源索引：floor(p/res + N/2)
+        old_ix = np.floor(px / res + src_n / 2.0).astype(np.int64)
+        old_iy = np.floor(py / res + src_n / 2.0).astype(np.int64)
+        valid = ((old_ix >= 0) & (old_ix < src_n) &
+                 (old_iy >= 0) & (old_iy < src_n))
+        ix_c = np.clip(old_ix, 0, src_n - 1)
+        iy_c = np.clip(old_iy, 0, src_n - 1)
+        # 语义数组按 (X, Y, Z) 存储，XY 展平顺序为 ix * N + iy
+        flat_idx = (ix_c * src_n + iy_c).reshape(-1)
+
+        def _gather_xyz(arr, invalid_val):
+            flat = arr.reshape(src_n * src_n, dz)
+            out = flat[flat_idx].copy().reshape(cs, cs, dz)
+            out[~valid] = invalid_val
+            return out
+
+        sem_new = _gather_xyz(semantics, 255)
+        ml_new = _gather_xyz(mask_lidar, 0)
+        mc_new = _gather_xyz(mask_camera, 0)
+        return sem_new, ml_new, mc_new
+
     def __call__(self, results):
         gt_boxes = results['gt_bboxes_3d'].tensor
         gt_boxes[:,2] = gt_boxes[:,2] + 0.5*gt_boxes[:,5]
@@ -1277,12 +1372,22 @@ class BEVAug(object):
             results['img_inputs'] = (imgs, rots, trans, intrins, post_rots,
                                      post_trans, bda_mat)
         if 'voxel_semantics' in results:
-            if flip_dx:
-                results['voxel_semantics'] = results['voxel_semantics'][::-1,...].copy()
-                results['mask_lidar'] = results['mask_lidar'][::-1,...].copy()
-                results['mask_camera'] = results['mask_camera'][::-1,...].copy()
-            if flip_dy:
-                results['voxel_semantics'] = results['voxel_semantics'][:,::-1,...].copy()
-                results['mask_lidar'] = results['mask_lidar'][:,::-1,...].copy()
-                results['mask_camera'] = results['mask_camera'][:,::-1,...].copy()
+            if self.occ_rot_scale:
+                sem_new, ml_new, mc_new = self._transform_occ_voxels(
+                    results['voxel_semantics'], results['mask_lidar'],
+                    results['mask_camera'], bda_rot, tran_bda)
+                results['voxel_semantics'] = sem_new
+                results['mask_lidar'] = ml_new
+                results['mask_camera'] = mc_new
+            else:
+                # 兼容 ep1/r1-r7：未启用 occ 旋转缩放时只做翻转（GT 已在
+                # LoadOccGTFromFile 中裁剪为 128x128）
+                if flip_dx:
+                    results['voxel_semantics'] = results['voxel_semantics'][::-1,...].copy()
+                    results['mask_lidar'] = results['mask_lidar'][::-1,...].copy()
+                    results['mask_camera'] = results['mask_camera'][::-1,...].copy()
+                if flip_dy:
+                    results['voxel_semantics'] = results['voxel_semantics'][:,::-1,...].copy()
+                    results['mask_lidar'] = results['mask_lidar'][:,::-1,...].copy()
+                    results['mask_camera'] = results['mask_camera'][:,::-1,...].copy()
         return results

@@ -8,6 +8,7 @@ from .loading import (LoadAnnotations3D, LoadAnnotations, BEVAug,
                       LoadPointsFromMultiSweeps, NormalizePointsColor,
                       PointSegClassMapping, PointToMultiViewDepth,
                       PrepareImageInputs, LoadOccGTFromFile)
+from .temporal_loading import PrepareTemporalImageInputs
 from .test_time_aug import MultiScaleFlipAug3D
 # yapf: disable
 from .transforms_3d import (AffineResize, BackgroundPointsFilter,
@@ -35,4 +36,5 @@ __all__ = [
     'LoadPointsFromDict', 'MultiViewWrapper', 'RandomRotate',
     'RangeLimitedRandomCrop', 'PrepareImageInputs', 'PointToMultiViewDepth',
     'LoadOccGTFromFile', 'ToEgo', 'VelocityAug', 'LoadAnnotations', 'BEVAug',
+    'PrepareTemporalImageInputs',
 ]

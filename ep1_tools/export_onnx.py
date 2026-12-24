@@ -4,20 +4,18 @@
 接口（静态 shape，逐帧几何索引由主机动态提供）：
     输入：
       img          float32 [6, 3, 256, 704]
-      ranks_depth  int32   [N_CAP]   按 BEV 体素排序的有效点索引，指向展平后的
-                                     depth[6,59,16,44]；补位为 0
-                                     （补位行在有效点之后，ends 只索引有效范围）
-      ranks_feat   int32   [N_CAP]   对应的 feat 行索引，指向展平后的
-                                     feat[6,16,44,64]（共 4224 行）；补位为 0
-      ends         int32   [V_CAP]   每个 BEV 体素在 cumsum 中的结束位置；
-                                     补位为最后一个有效 end
-      rank_starts  int32   [V_CAP]   每个 BEV 体素的编号 (y*128+x)；
-                                     补位为 DUMMY=V*1（额外一行 dummy）
+      ranks_depth  int32   [N_PAD]   分块体素池化的 depth 索引（N_PAD = C_CAP * G）
+                                     ranks_depth 指向展平后的 depth[6,59,16,44]
+                                     （补位索引 DEPTH_ZERO = 249216，指向图内追加的零行）
+      ranks_feat   int32   [N_PAD]   分块体素池化的 feat 行索引，指向展平后的
+                                     feat[6,16,44,64]（4224 行 + 1 行零，补位 FEAT_ZERO=4224）
+      chunk_voxel  int32   [C_CAP]   每个分块的 BEV 体素编号 (y*128+x)；
+                                     补位为 DUMMY=16384（scatter 的 dummy 行）
     输出：
       reg, height, dim, rot, vel, heatmap  float32 [1, C, 128, 128]
-      occ                                  int32   [1, 16, 128, 128]
-                                           （图内 ArgMax 压缩后的类别标签，
-                                             channel=dz，空间 H=Y、W=X）
+      occ_logits                           float32 [1, 16, 18, 128, 128]
+                                           （OMG 编译配置为 Quantized U8 输出，
+                                            板端在 CPU 上做 18 类 argmax 得到标签）
 
 图中只使用 OMG 2.1.6 在 LQ560ProV200 上支持的算子（与官方优化后的
 bevdet/flashocc ONNX 属于同类算子）。输出 ONNX 写到指定路径（onnx/ 只放模型），
@@ -49,7 +47,9 @@ CAM_NAMES = ['CAM_FRONT_LEFT', 'CAM_FRONT', 'CAM_BACK_LEFT',
              'CAM_FRONT_RIGHT', 'CAM_BACK', 'CAM_BACK_RIGHT']
 CAM_ORDER = ['CAM_FRONT_LEFT', 'CAM_FRONT', 'CAM_FRONT_RIGHT',
              'CAM_BACK_LEFT', 'CAM_BACK', 'CAM_BACK_RIGHT']
-OUTPUT_NAMES = ['reg', 'height', 'dim', 'rot', 'vel', 'heatmap', 'occ']
+OUTPUT_NAMES = ['reg', 'height', 'dim', 'rot', 'vel', 'heatmap', 'occ_logits']
+CHUNK_SIZE = 16
+CHUNK_CAP = 16496  # 全量 val（G=16）最大 chunk 数 16496，留有余量
 
 # ----------------------------------------------------------------------------
 # 自定义算子：发出单个 ONNX ScatterND（编译为 NPU ScatterND）
@@ -66,7 +66,7 @@ def register_scatter_nd():
 
     def _impl(data, indices, updates):
         out = data.clone()
-        out.index_copy_(0, indices.reshape(-1).long(), updates)
+        out.index_add_(0, indices.reshape(-1).long(), updates)
         return out
 
     lib.impl('scatter_nd', _impl, 'CPU')
@@ -74,7 +74,7 @@ def register_scatter_nd():
 
     def _symbolic(g, data, indices, updates):
         idx64 = g.op('Cast', indices, to_i=7)  # 将索引转为 int64（int32/int64 -> int64）
-        return g.op('ScatterND', data, idx64, updates)
+        return g.op('ScatterND', data, idx64, updates, reduction_s='add')
 
     torch.onnx.register_custom_op_symbolic(
         'bevdet_ops::scatter_nd', _symbolic, 16)
@@ -103,16 +103,15 @@ class R1OnnxWrapper(nn.Module):
         self.occ_dz = int(model.occ_head.Dz)
         self.occ_classes = int(model.occ_head.num_classes)
         # channel-last 的 BEV 缓冲：第 0..Y*X-1 行为真实体素，最后一行
-        # 作为补位槽位的 dummy 目标。
+        # 作为补位分块的 dummy 目标。
         self.register_buffer(
             'scatter_base',
             torch.zeros(self.bev_y * self.bev_x + 1, self.feat_channels))
-        # 组末尾差分前先拼一行零：
-        # sums[0] = ge[0]，sums[i] = ge[i] - ge[i-1]
-        self.register_buffer(
-            'zero_upd_row', torch.zeros(1, self.feat_channels))
+        # 追加的零行：分块内补位点取 depth 零行 / feat 零行，乘积为 0
+        self.register_buffer('zero_depth_row', torch.zeros(1))
+        self.register_buffer('zero_feat_row', torch.zeros(1, self.feat_channels))
 
-    def forward(self, img, ranks_depth, ranks_feat, ends, rank_starts):
+    def forward(self, img, ranks_depth, ranks_feat, chunk_voxel):
         m = self.model
         x = m.img_backbone(img)
         x = m.img_neck(x)
@@ -122,28 +121,22 @@ class R1OnnxWrapper(nn.Module):
         vx = m.img_view_transformer.depth_net(x)       # 形状 [6, D+64, 16, 44]
         depth = vx[:, :self.depth_bins].softmax(dim=1)  # 形状 [6, 59, 16, 44]
         feat = vx[:, self.depth_bins:]                  # 形状 [6, 64, 16, 44]
-        # 不再物化完整体积 [6,64,59,16,44]（16M 元素，NPU 上很慢）：
-        # 直接按 ranks_depth / ranks_feat 取出有效点的 depth 与 feat 再相乘。
+        # 分块体素池化（避免全长 CumSum：板端 CumSum 慢且量化尺度会被拉坏）：
+        # 每个 BEV 体素的点按 CHUNK_SIZE 分块，块内求 sum 后 ScatterND(add)
+        # 累加到对应体素；补位点通过追加的零 depth/feat 行产生 0 贡献。
         depth_flat = depth.reshape(self.n_all)          # 形状 [249216]
         feat_rows = feat.permute(0, 2, 3, 1).reshape(
             self.n_feat_rows, self.feat_channels)       # 形状 [4224, 64]
-        # 补位索引都填 0：补位行在有效点之后，ends 只索引前 n_kept 个点，
-        # 因此补位行不会影响任何体素的和。
-        d_sel = depth_flat.index_select(0, ranks_depth)  # 形状 [N_CAP]
-        f_sel = feat_rows.index_select(0, ranks_feat)    # 形状 [N_CAP, 64]
-        pts = f_sel * d_sel.unsqueeze(1)                 # 形状 [N_CAP, 64]
-        cs = pts.cumsum(dim=0)                          # 形状 [N_CAP, 64]
-        ge = cs.index_select(0, ends)                   # 形状 [V_CAP, 64]
-        # OMG 2.1.6 的 VoxelPoolingToMatMulPass 对经典差分布局
-        # （Slice, Slice, Slice -> Sub -> Concat）存在不稳定问题。
-        # 下面改用等价的 shift-pad 形式（数学上完全一致），不会命中
-        # 那个有 bug 的 pass：sums[0] = ge[0]，sums[i] = ge[i] - ge[i-1]。
-        ge_prev = torch.cat([self.zero_upd_row, ge[:-1]], dim=0)
-        sums = ge - ge_prev                             # 形状 [V_CAP, 64]
-        idx_col = rank_starts.unsqueeze(1)              # 形状 [V_CAP, 1]
+        depth_pad = torch.cat([depth_flat, self.zero_depth_row], dim=0)
+        feat_pad = torch.cat([feat_rows, self.zero_feat_row], dim=0)
+        d_sel = depth_pad.index_select(0, ranks_depth)   # 形状 [N_PAD]
+        f_sel = feat_pad.index_select(0, ranks_feat)     # 形状 [N_PAD, 64]
+        pts = f_sel * d_sel.unsqueeze(1)                 # 形状 [N_PAD, 64]
+        chunk_sums = pts.view(CHUNK_CAP, CHUNK_SIZE, self.feat_channels).sum(dim=1)
+        idx_col = chunk_voxel.unsqueeze(1)               # 形状 [C_CAP, 1]
         dense = torch.ops.bevdet_ops.scatter_nd(
-            self.scatter_base, idx_col, sums)           # 形状 [16385, 64]
-        dense = dense[:self.bev_y * self.bev_x]         # 形状 [16384, 64]
+            self.scatter_base, idx_col, chunk_sums)      # 形状 [16385, 64]
+        dense = dense[:self.bev_y * self.bev_x]          # 形状 [16384, 64]
         bev = dense.reshape(self.bev_y, self.bev_x,
                             self.feat_channels).permute(2, 0, 1).unsqueeze(0)
         # bev 形状: [1, 64, 128, 128]（H=Y，W=X）
@@ -159,23 +152,27 @@ class R1OnnxWrapper(nn.Module):
         # 再送入 occ_head；注意与模型实现保持对称。
         occ_feat = m._occ_feat([bev])                   # 形状 [1, 128, 128, 128]
         occ_logits = m.occ_head.forward_nchw(occ_feat)  # 形状 [1, 288, 128, 128]
-        # 在类别维（18 类）做 ArgMax，把 occ 输出压缩为 int32 类别标签
-        # [1, Dz=16, Y=128, X=128]，输出体积从 ~18.9MB 降到 ~1MB。
-        occ = occ_logits.view(1, self.occ_dz, self.occ_classes,
-                              self.bev_y, self.bev_x).argmax(dim=2)
-        occ = occ.to(torch.int32)                       # 形状 [1, 16, 128, 128]
+        # 输出 [1, Dz=16, Classes=18, Y=128, X=128] 的 logits；编译时通过
+        # outputs 配置转为 Quantized U8（4.7MB），板端 CPU 做 argmax（比
+        # NPU 图内 ArgMax 快约 20ms，且保持单调性不变）。
+        occ_logits = occ_logits.view(1, self.occ_dz, self.occ_classes,
+                                     self.bev_y, self.bev_x)
         return (d['reg'], d['height'], d['dim'], d['rot'], d['vel'],
-                d['heatmap'], occ)
+                d['heatmap'], occ_logits)
 
 
 # ----------------------------------------------------------------------------
 # 几何索引（逐帧动态外参/内参/几何）
 # ----------------------------------------------------------------------------
-def geometry_indices(model, data, n_cap, v_cap, n_all):
-    """为单个数据集样本计算 4 个索引数组（ranks_depth/ranks_feat/ends/rank_starts）。
+def geometry_indices(model, data, chunk_cap=CHUNK_CAP, chunk_size=CHUNK_SIZE):
+    """为单个数据集样本计算分块体素池化的 3 个几何索引数组。
 
+    返回 (ranks_depth, ranks_feat, chunk_voxel, stats)：
+      - ranks_depth / ranks_feat: int32 [chunk_cap * chunk_size]
+      - chunk_voxel: int32 [chunk_cap]
     与 configs/ep1/r1.py 中 BEVDet.prepare_inputs +
-    LSSViewTransformer.get_lidar_coor + voxel_pooling_prepare_v2 的逻辑一致。
+    LSSViewTransformer.get_lidar_coor + voxel_pooling_prepare_v2 的几何一致；
+    每个体素的点按 chunk_size 分块，不足补零行索引（DEPTH_ZERO / FEAT_ZERO）。
     """
     inp = data['img_inputs'][0]
     imgs, s2e, e2g, intr, post_rot, post_trans, bda = inp
@@ -197,29 +194,52 @@ def geometry_indices(model, data, n_cap, v_cap, n_all):
         raise RuntimeError('no valid BEV points for this sample')
     n_kept = int(rd.numel())
     n_vox = int(ist.numel())
-    if n_kept > n_cap:
+    ends_v = (ist.long() + ilen.long() - 1).numpy().astype(np.int64)
+    starts_v = rb[ist.long()].numpy().astype(np.int64)
+    rd_v = rd.numpy().astype(np.int64)
+    rf_v = rf.numpy().astype(np.int64)
+    n_all = 6 * 59 * 16 * 44
+    n_feat = 6 * 16 * 44
+    g = int(chunk_size)
+    chunks_rd, chunks_rf, chunks_v = [], [], []
+    prev = -1
+    for i in range(n_vox):
+        e = int(ends_v[i])
+        if e <= prev:
+            continue
+        s0 = prev + 1
+        prev = e
+        seg_rd = rd_v[s0:e + 1]
+        seg_rf = rf_v[s0:e + 1]
+        v = int(starts_v[i])
+        for k in range(0, len(seg_rd), g):
+            dr = seg_rd[k:k + g]
+            fr = seg_rf[k:k + g]
+            n = len(dr)
+            bd = np.full((g,), n_all, dtype=np.int64)
+            bd[:n] = dr
+            bf = np.full((g,), n_feat, dtype=np.int64)
+            bf[:n] = fr
+            chunks_rd.append(bd)
+            chunks_rf.append(bf)
+            chunks_v.append(v)
+    n_chunks = len(chunks_v)
+    if n_chunks > chunk_cap:
         raise RuntimeError(
-            'N_kept=%d exceeds n_cap=%d; re-export with --n-cap >= %d'
-            % (n_kept, n_cap, n_kept))
-    if n_vox > v_cap:
-        raise RuntimeError(
-            'N_vox=%d exceeds v_cap=%d; re-export with --v-cap >= %d'
-            % (n_vox, v_cap, n_vox))
-    ends_v = (ist.long() + ilen.long() - 1).numpy().astype(np.int32)
-    starts_v = rb[ist.long()].numpy().astype(np.int32)
-    # 补位填 0（合法索引即可）：补位行排在有效点之后，ends 只索引有效范围。
-    ranks_depth = np.zeros((n_cap,), dtype=np.int32)
-    ranks_depth[:n_kept] = rd.numpy().astype(np.int32)
-    ranks_feat = np.zeros((n_cap,), dtype=np.int32)
-    ranks_feat[:n_kept] = rf.numpy().astype(np.int32)
-    ends = np.full((v_cap,), ends_v[-1], dtype=np.int32)
-    ends[:n_vox] = ends_v
-    rank_starts = np.full((v_cap,), 128 * 128, dtype=np.int32)
-    rank_starts[:n_vox] = starts_v
-    stats = dict(n_kept=n_kept, n_vox=n_vox,
-                 max_rank_bev=int(starts_v.max()),
-                 min_rank_bev=int(starts_v.min()))
-    return ranks_depth, ranks_feat, ends, rank_starts, stats
+            'n_chunks=%d exceeds chunk_cap=%d; re-export with --chunk-cap >= %d'
+            % (n_chunks, chunk_cap, n_chunks))
+    rd_out = np.concatenate(chunks_rd) if chunks_rd else np.zeros((0,), np.int64)
+    rf_out = np.concatenate(chunks_rf) if chunks_rf else np.zeros((0,), np.int64)
+    cv_out = np.array(chunks_v, dtype=np.int64)
+    pad = int(chunk_cap) - n_chunks
+    if pad > 0:
+        rd_out = np.concatenate([rd_out, np.full((pad * g,), n_all, np.int64)])
+        rf_out = np.concatenate([rf_out, np.full((pad * g,), n_feat, np.int64)])
+        cv_out = np.concatenate([cv_out, np.full((pad,), 128 * 128, np.int64)])
+    stats = dict(n_kept=n_kept, n_vox=n_vox, n_chunks=n_chunks,
+                 max_chunk_len=int(np.max(np.diff(np.concatenate([[-1], ends_v])))) if n_vox else 0)
+    return (rd_out.astype(np.int32), rf_out.astype(np.int32),
+            cv_out.astype(np.int32), stats)
 
 
 def frame_array(data):
@@ -389,12 +409,10 @@ def parse_args():
                         help='Compilation/data 目录；存在时直接把 '
                              'model/calibration/frames 写到这里'
                              '（默认：../Compilation/data）')
-    parser.add_argument('--n-cap', type=int, default=184320,
-                        help='ranks_depth/ranks_feat 补位后的有效点容量'
-                             '（新 r1 几何：val N_kept 最大约 179,971，留余量）')
-    parser.add_argument('--v-cap', type=int, default=13312,
-                        help='ends/rank_starts 补位后的 BEV 体素容量'
-                             '（新 r1 几何：val N_vox 最大约 11,977，留余量）')
+    parser.add_argument('--chunk-size', type=int, default=CHUNK_SIZE,
+                        help='分块体素池化的块大小 G（默认 16）')
+    parser.add_argument('--chunk-cap', type=int, default=CHUNK_CAP,
+                        help='分块数上限 C_CAP（全量 val G=16 最大 16496）')
     parser.add_argument('--calib-indices', type=int, nargs='*', default=None,
                         help='显式指定用于校准的 val 数据集索引')
     parser.add_argument('--num-calib-frames', type=int, default=4)
@@ -440,12 +458,11 @@ def write_compile_data(root, onnx_path, dataset, calib_indices, calib_data,
         shutil.rmtree(calib_out)
     os.makedirs(calib_out)
     for k, idx in enumerate(calib_indices):
-        img, rd, rf, ends, rs, stats = calib_data[idx]
+        img, rd, rf, cv, stats = calib_data[idx]
         cfg_dir = osp.join(calib_out, '%04d' % k)
         os.makedirs(cfg_dir)
         arrays = OrderedDict([('img', img), ('ranks_depth', rd),
-                              ('ranks_feat', rf), ('ends', ends),
-                              ('rank_starts', rs)])
+                              ('ranks_feat', rf), ('chunk_voxel', cv)])
         for name, arr in arrays.items():
             arr.astype(input_dtypes[name], copy=False).tofile(
                 osp.join(cfg_dir, name + '.bin'))
@@ -459,13 +476,12 @@ def write_compile_data(root, onnx_path, dataset, calib_indices, calib_data,
         os.makedirs(dst)
         info = dataset.data_infos[idx]
         token = info['token']
-        img, rd, rf, ends, rs, stats = calib_data[idx]
+        img, rd, rf, cv, stats = calib_data[idx]
         img.astype(np.float32).tofile(
             osp.join(dst, token + '_6x3x256x704.bin'))
         rd.astype(np.float32).tofile(osp.join(dst, 'ranks_depth.f32.bin'))
         rf.astype(np.float32).tofile(osp.join(dst, 'ranks_feat.f32.bin'))
-        ends.astype(np.float32).tofile(osp.join(dst, 'ends.f32.bin'))
-        rs.astype(np.float32).tofile(osp.join(dst, 'rank_starts.f32.bin'))
+        cv.astype(np.float32).tofile(osp.join(dst, 'chunk_voxel.f32.bin'))
         cams_json = []
         for name in CAM_ORDER:
             cam = info['cams'][name]
@@ -542,17 +558,20 @@ def main():
 
     wrapper = R1OnnxWrapper(model).eval()
     n_all = wrapper.n_all
+    n_pad = args.chunk_cap * args.chunk_size
+    if n_pad != CHUNK_CAP * CHUNK_SIZE:
+        print('WARNING: export wrapper CHUNK_CAP/CHUNK_SIZE constants differ '
+              'from args (%d/%d vs %d/%d); update script constants!'
+              % (args.chunk_cap, args.chunk_size, CHUNK_CAP, CHUNK_SIZE))
     input_shapes = OrderedDict([
         ('img', [6, 3, 256, 704]),
-        ('ranks_depth', [args.n_cap]),
-        ('ranks_feat', [args.n_cap]),
-        ('ends', [args.v_cap]),
-        ('rank_starts', [args.v_cap]),
+        ('ranks_depth', [n_pad]),
+        ('ranks_feat', [n_pad]),
+        ('chunk_voxel', [args.chunk_cap]),
     ])
     input_dtypes = OrderedDict([
         ('img', np.float32), ('ranks_depth', np.int32),
-        ('ranks_feat', np.int32), ('ends', np.int32),
-        ('rank_starts', np.int32)])
+        ('ranks_feat', np.int32), ('chunk_voxel', np.int32)])
 
     # 记录 interpolate 调用形状，用于清理 Resize（仅做一次干净的 forward）
     _interp_calls = []
@@ -566,11 +585,10 @@ def main():
     torch.nn.functional.interpolate = _recording_interpolate
     try:
         d_img = torch.zeros(6, 3, 256, 704)
-        d_rd = torch.zeros(args.n_cap, dtype=torch.int32)
-        d_rf = torch.zeros(args.n_cap, dtype=torch.int32)
-        d_ends = torch.zeros(args.v_cap, dtype=torch.int32)
-        d_rs = torch.zeros(args.v_cap, dtype=torch.int32)
-        wrapper(d_img, d_rd, d_rf, d_ends, d_rs)
+        d_rd = torch.zeros(n_pad, dtype=torch.int32)
+        d_rf = torch.zeros(n_pad, dtype=torch.int32)
+        d_cv = torch.zeros(args.chunk_cap, dtype=torch.int32)
+        wrapper(d_img, d_rd, d_rf, d_cv)
     finally:
         torch.nn.functional.interpolate = _orig_interp
     print('interpolate calls:', [(tuple(a[2:]), tuple(b[2:])) for a, b in _interp_calls],
@@ -580,19 +598,18 @@ def main():
     for idx in calib_indices:
         data = dataset[idx]
         img = frame_array(data)
-        rd, rf, ends, rs, stats = geometry_indices(
-            model, data, args.n_cap, args.v_cap, n_all)
-        calib_data[idx] = (img, rd, rf, ends, rs, stats)
+        rd, rf, cv, stats = geometry_indices(
+            model, data, args.chunk_cap, args.chunk_size)
+        calib_data[idx] = (img, rd, rf, cv, stats)
         print('frame %d: %s' % (idx, json.dumps(stats)), flush=True)
 
     first_idx = calib_indices[0]
-    img, rd, rf, ends, rs, _ = calib_data[first_idx]
+    img, rd, rf, cv, _ = calib_data[first_idx]
     tmp_onnx = onnx_path + '.tmp'
     torch.onnx.export(
         wrapper,
         (torch.from_numpy(img), torch.from_numpy(rd),
-         torch.from_numpy(rf), torch.from_numpy(ends),
-         torch.from_numpy(rs)),
+         torch.from_numpy(rf), torch.from_numpy(cv)),
         tmp_onnx, input_names=list(input_shapes.keys()),
         output_names=OUTPUT_NAMES, opset_version=args.opset)
     model_onnx = cleanup_onnx(tmp_onnx, onnx_path, _interp_calls)
@@ -625,9 +642,9 @@ def main():
         if sess_inputs != list(input_shapes.keys()):
             raise RuntimeError('unexpected ort input order %s' % sess_inputs)
         for k, idx in enumerate(calib_indices):
-            img, rd, rf, ends, rs, stats = calib_data[idx]
+            img, rd, rf, cv, stats = calib_data[idx]
             feed = {'img': img, 'ranks_depth': rd, 'ranks_feat': rf,
-                    'ends': ends, 'rank_starts': rs}
+                    'chunk_voxel': cv}
             t1 = time.time()
             ort_outs = sess.run(None, feed)
             t_ort = time.time() - t1
@@ -636,30 +653,28 @@ def main():
                 pt_outs = wrapper(torch.from_numpy(img),
                                   torch.from_numpy(rd),
                                   torch.from_numpy(rf),
-                                  torch.from_numpy(ends),
-                                  torch.from_numpy(rs))
+                                  torch.from_numpy(cv))
             t_pt = time.time() - t1
             errs = []
             occ_mismatch = 0
             occ_total = 0
             for name, p, o in zip(OUTPUT_NAMES, pt_outs, ort_outs):
-                if name == 'occ':
-                    pn = p.numpy().astype(np.int64)
-                    on = np.asarray(o).astype(np.int64)
-                    occ_mismatch = int((pn != on).sum())
-                    occ_total = int(pn.size)
-                    continue
                 pn = p.numpy()
+                if name == 'occ_logits':
+                    pn_l = pn.argmax(axis=2).astype(np.int64)
+                    on_l = np.asarray(o).argmax(axis=2).astype(np.int64)
+                    occ_mismatch = int((pn_l != on_l).sum())
+                    occ_total = int(pn_l.size)
                 dmax = float(np.abs(pn - o).max())
                 amp = max(float(np.abs(pn).max()), 1e-6)
                 errs.append((name, dmax, dmax / amp, amp))
             worst = max(e[1] for e in errs)
             worst_rel = max(e[2] for e in errs)
-            line = ('frame=%d idx=%d n_kept=%d n_vox=%d ort=%.2fs pt=%.2fs '
+            line = ('frame=%d idx=%d n_kept=%d n_vox=%d n_chunks=%d ort=%.2fs pt=%.2fs '
                     'max_abs_diff=%.6g max_rel_diff=%.3g '
                     'occ_label_mismatch=%d/%d ortm_ort_ms=%.1f '
-                    % (k, idx, stats['n_kept'], stats['n_vox'], t_ort, t_pt,
-                       worst, worst_rel, occ_mismatch, occ_total,
+                    % (k, idx, stats['n_kept'], stats['n_vox'], stats['n_chunks'],
+                       t_ort, t_pt, worst, worst_rel, occ_mismatch, occ_total,
                        t_ort * 1000))
             line += ' '.join('%s:%.3g' % (e[0], e[1]) for e in errs)
             print(line, flush=True)
@@ -687,20 +702,20 @@ def main():
                 ref_d = model.pts_bbox_head(feats)[0][0]
                 ref_occ = model.occ_head(model._occ_feat(feats))
             ref = [ref_d[k] for k in OUTPUT_NAMES[:6]]
-            img, rd, rf, ends, rs, _ = calib_data[calib_indices[0]]
+            img, rd, rf, cv, _ = calib_data[calib_indices[0]]
             with torch.no_grad():
                 w_outs = wrapper(torch.from_numpy(img),
                                  torch.from_numpy(rd),
                                  torch.from_numpy(rf),
-                                 torch.from_numpy(ends),
-                                 torch.from_numpy(rs))
+                                 torch.from_numpy(cv))
             diffs = []
             for name, a, b in zip(OUTPUT_NAMES[:6], ref, w_outs[:6]):
                 dmax = float((a - b).abs().max())
                 diffs.append((name, dmax))
-            # wrapper occ 输出 [1,Dz,Y,X] int32 标签；ref_occ 为 [1,X,Y,Dz,C] logits
+            # wrapper occ_logits [1,Dz,C,Y,X]；ref_occ 为 [1,X,Y,Dz,C] logits
             ref_occ_label = ref_occ.argmax(-1).long()
-            occ_label = w_outs[6].permute(0, 3, 2, 1).long()
+            occ_label = w_outs[6].argmax(dim=2).long()
+            occ_label = occ_label.permute(0, 3, 2, 1)
             diffs.append(('occ_label_mismatch',
                            int((occ_label != ref_occ_label).sum())))
             msg = ('wrapper_vs_model idx=%d ' % calib_indices[0] +

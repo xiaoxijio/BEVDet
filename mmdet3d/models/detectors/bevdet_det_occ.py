@@ -25,6 +25,7 @@ class BEVDetDetOcc(BEVDet):
                  depth_loss_weight=0.0,
                  occ_bev_crop_size=0,
                  occ_bev_resize_size=0,
+                 freeze_occ_head=False,
                  **kwargs):
         """
         参数：
@@ -41,6 +42,10 @@ class BEVDetDetOcc(BEVDet):
                 不裁剪（旧 ±25.6m 配置）。
             occ_bev_resize_size (int): 裁剪后双线性上采样到的边长（默认 128，
                 对应 occ 头与 128x128@0.4m 的 occ GT）；0 表示不缩放。
+            freeze_occ_head (bool): 是否冻结 occ_head 参数（requires_grad=False）。
+                ep2 阶段一 det-only 训练时设为 True：保留 occ 头权重（便于阶段二
+                直接加载），但不参与梯度和 DDP 同步；若 occ_loss_weight<=0
+                forward_train 也不会计算 occ 分支前向/loss。
         """
         super(BEVDetDetOcc, self).__init__(**kwargs)
         self.occ_head = builder.build_head(occ_head) \
@@ -53,6 +58,10 @@ class BEVDetDetOcc(BEVDet):
         self.depth_loss_weight = depth_loss_weight
         self.occ_bev_crop_size = occ_bev_crop_size
         self.occ_bev_resize_size = occ_bev_resize_size
+        self.freeze_occ_head = freeze_occ_head
+        if self.occ_head is not None and self.freeze_occ_head:
+            for p in self.occ_head.parameters():
+                p.requires_grad_(False)
 
     def _det_feats(self, img_feats):
         """检测分支输入：可选先经过 det 残差 adapter。"""
@@ -104,7 +113,9 @@ class BEVDetDetOcc(BEVDet):
             img_metas, gt_bboxes_ignore)
         losses.update(losses_pts)
         # 占用分支（FlashOCC BEVOCCHead2D）：共享 BEV 特征，可选过 occ adapter
-        if self.occ_head is not None:
+        # occ_loss_weight<=0（ep2 阶段一 det-only）时完全跳过 occ 前向/loss，
+        # 保证不会因未使用 occ_head 参数触发 DDP 报错，也省掉 occ 头计算。
+        if self.occ_head is not None and self.occ_loss_weight > 0:
             occ_pred = self.occ_head(self._occ_feat(img_feats))
             loss_occ = self.occ_head.loss(
                 occ_pred, kwargs['voxel_semantics'], kwargs['mask_camera'])

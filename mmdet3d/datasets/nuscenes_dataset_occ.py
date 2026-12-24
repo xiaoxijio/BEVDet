@@ -36,6 +36,14 @@ colors_map = np.array(
 
 @DATASETS.register_module()
 class NuScenesDatasetOccpancy(NuScenesDataset):
+    def __init__(self, with_prev=False, **kwargs):
+        """参数：
+            with_prev (bool): 是否在 get_data_info 中附带上一关键帧信息
+                （ep3 时序训练/验证使用）；默认 False，保持 ep1 单帧行为。
+        """
+        self.with_prev = with_prev
+        super(NuScenesDatasetOccpancy, self).__init__(**kwargs)
+
     def get_data_info(self, index):
         """Get data info according to the given index.
 
@@ -54,10 +62,26 @@ class NuScenesDatasetOccpancy(NuScenesDataset):
                 - lidar2img (list[np.ndarray], optional): Transformations
                     from lidar to different cameras.
                 - ann_info (dict): Annotation info.
+                - prev (dict): 上一关键帧 info（仅 with_prev=True）。
+                - has_prev (float): 是否存在同一 scene 的上一帧（1/0）。
         """
         input_dict = super(NuScenesDatasetOccpancy, self).get_data_info(index)
+        info = self.data_infos[index]
         # standard protocol modified from SECOND.Pytorch
-        input_dict['occ_gt_path'] = self.data_infos[index]['occ_path']
+        input_dict['occ_gt_path'] = info['occ_path']
+        if self.with_prev:
+            # infos 按 scene 分组、scene 内按 timestamp 排序；index-1 同 scene
+            # 即上一关键帧，否则为 scene 首帧（无上一帧，模型 mask=0 退化为单帧）
+            has_prev = False
+            prev_info = info
+            if index > 0:
+                cand = self.data_infos[index - 1]
+                if (cand.get('scene_token') == info.get('scene_token')
+                        and cand.get('timestamp', 0) <= info.get('timestamp', 0)):
+                    prev_info = cand
+                    has_prev = True
+            input_dict['prev'] = prev_info
+            input_dict['has_prev'] = 1.0 if has_prev else 0.0
         return input_dict
 
     def evaluate(self, occ_results, runner=None, show_dir=None, **eval_kwargs):
