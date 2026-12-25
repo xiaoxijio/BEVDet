@@ -1,0 +1,142 @@
+# ep3：MobileNetV4 + 强增广 + bev_encoder 后共享 BEV 递归时序融合
+
+目标：在 LQ560V200 上把检测 mAP 推向 37、occ mIoU 推向 35，同时保持
+部署推理 <100ms（板端）。注意这是目标而非保证——最终指标取决于完整训练
+轮数和调参；本目录先给出完整可训练实现、初始化权重和消融配置。
+
+## 1. 相对 ep1/ep2 的主要改动
+
+### 1.1 Backbone：MobileNetV4-Conv-Medium（timm 权重）
+- 新增 `mmdet3d/models/backbones/mobilenetv4.py`，结构/参数命名与
+  `mobilenetv4_conv_medium.e500_r256_in1k` 完全一致，直接加载：
+  `ckpts/mobilenetv4_conv_medium.e500_r256_in1k.pth`；
+- 输出 stage2 `[160,16,44]`（1/16）与 stage4 `[960,8,22]`（1/32），
+  接 `CustomFPN(in_channels=[160,960], out_channels=256, out_ids=[0])`；
+- 训练时保留 BN（预训练权重的标准用法）；部署/导出前调用
+  `model.img_backbone.fuse_bn()` 可把所有 Conv+BN 折成带 bias 的 Conv，
+  推理图无 BN，方便 NPU 编译（已做数值等价校验，误差 ~1e-5）。
+
+### 1.2 时序融合：bev_encoder 后的共享 BEV 递归融合 + 64×64 状态
+新增 `BEVSharedTemporalFusion`（`mmdet3d/models/necks/temporal_fusion.py`）：
+```text
+curr_raw (64ch, 128x128) -> 共享 bev_encoder -> shared_curr (128ch, 128x128)
+cur64   = 卷积下采样(shared_curr)                 # 128ch, 64x64
+prev64  = 上一帧融合后的 64x64 状态（递归缓存）
+aligned64 = Gather 双线性 warp(prev64, ego-motion+bda)
+delta64 = gate_fusion(cur64, aligned64)           # 零初始化残差
+fused64 = cur64 + mask * delta64                  # 下一帧缓存该 fused64
+shared_out = shared_curr + upsample(delta64)      # 残差回填 128x128
+```
+- 检测/占用头仍使用 128×128 高分辨率共享特征；时序递归状态压缩到
+  64×64×128（fp32 约 2MB），warp/融合计算量比 128×128 小约 4 倍；
+- **递归状态是上一帧融合后的 `fused64`**（不是单帧 raw BEV）；
+- 训练采用 **3 帧截断展开**（t, t-1, t-2）：
+  - t-2/t-1 帧 no_grad 前向；
+  - `fused_{t-1} = fusion(cur64_{t-1}, warp(cur64_{t-2}))`（detach）；
+  - 当前帧 `fused_t = fusion(cur64_t, warp(fused_{t-1}))` 带梯度；
+  - 首帧/缺少 t-2 时 mask=0，自动退化；
+- 部署推理只需：`shared_curr = bev_encoder(raw_t)` ->
+  `shared_out, fused64 = shared_fusion(shared_curr, cache_fused64, warp)`；
+  缓存 `fused64` 给下一帧，**不需要重跑上一帧网络**；
+- `out_conv` 零初始化，融合初始残差为 0，与单帧模型输出完全等价；
+- 导出时序 wrapper 时接口应为：当前帧图像/几何索引 + 缓存的
+  `fused64 [1,128,64,64]` + ego-motion/bda（或预计算 warp 矩阵/索引）+
+  `has_prev` mask；当前 `ep1_tools/export_onnx.py` 仍是单帧接口，未接时序。
+
+### 1.3 数据增广
+- BEV 旋转/缩放/翻转/随机平移：`rot_lim=(-22.5,22.5)`、
+  `scale_lim=(0.95,1.05)`、`flip_dx/flip_dy=0.5`、`tran_lim=[0.3,0.3,0]`；
+- occ 体素 GT：复用 ep1/r8 的逆映射最近邻重采样
+  `LoadOccGTFromFile(crop_size=None)` + `BEVAug(occ_rot_scale=True,
+  occ_crop_size=128, occ_voxel_size=0.4)`（完整 200×200 GT 变换后裁剪 128）；
+- 图像侧：在原有 resize/rot/flip/crop 外增加 `photo_metric_distortion`
+  亮度/对比度/饱和度/色相扰动（`data_config['pmd']`，rate=0.5）；
+- 保留 CBGSDataset 类别均衡采样。
+
+### 1.4 深度监督
+- `depth_loss_weight=0.05`（与官方 FlashOcc 对齐；r7 用 1.0 时
+  loss_depth≈2.0 主导联合 loss 导致 mAP 掉 1.88，已确认问题）。
+
+### 1.5 稀有类与检测头
+- `CenterHead` 新增 `class_weight`，对 10 类 heatmap focal loss 按类别加权
+  （配置：`[0.8,1.0,2.0,0.8,1.8,0.8,1.2,1.5,1.0,0.8]`，loss 内归一化均值为 1），
+  提升 construction_vehicle/trailer/truck/bicycle/motorcycle 等稀有类；
+- `r2.py` 额外提供轻量 depthwise-separable 检测头（`SeparateHead.use_dw_sep=True`）：
+  shared_conv 为 1×1(128→64)+ReLU+DS 残差块，各任务头为 depthwise 3×3 +
+  pointwise 1×1 + ReLU + 1×1 输出，128×128 上 3×3 卷积 MACs 降低约 8 倍，
+  Det head 参数量约 4.3 万（标准 head 约 30.7 万），全部无 BN/标准算子。
+
+## 2. 配置列表
+
+| 配置 | 检测头 | 深度监督 | 说明 |
+| --- | --- | --- | --- |
+| `r1.py` | 标准 CenterHead（从 r1 复制权重） | 0.05 | 主推全量配置：MobileNetV4 + FPN + 共享 BEV 递归时序融合 + 强增广 + 类别权重 |
+| `r2.py` | 轻量 depthwise-separable CenterHead | 0.05 | 更快的 head 架构（新 head 随机初始化，其余同 r1） |
+| `r3.py` | 标准 CenterHead | 0.0 | 关闭深度监督的消融，用于判断 depth 0.05 是否真正有收益 |
+
+所有配置默认：20 epochs、lr=2e-4、`lr_config step=[16]`、CBGS、
+`with_prev=True, with_prev2=True`。训练成本约为单帧的 3 倍（t/t-1/t-2
+三帧前向 + 18 张图读取）；如资源有限可改小 `max_epochs`（如 12，step=[9]）
+或减小 `samples_per_gpu`（16 显存不足时改 8）。
+
+## 3. 初始化权重
+
+`ckpts/ep3_init.pth` / `ckpts/ep3_init_dwsep.pth` 已由工具生成：
+- `img_backbone`：MobileNetV4 ImageNet 预训练权重；
+- `img_neck`：新通道（160→256,960→256）+ fpn_conv 从 r1 复制（若形状一致）；
+- `img_view_transformer` / `img_bev_encoder_*` / `pts_bbox_head`（r1 标准头时）
+  / `occ_head`：从 `work_dirs/ep1_r1/epoch_20_ema.pth` 复制同形状权重；
+- `shared_temporal_fusion`：新模块随机初始化，`out_conv` 保持零初始化；
+- `ep3_init_dwsep.pth` 不复制 r1 检测头（结构不同），dwsep head 使用默认
+  Kaiming + heatmap bias=-2.19 初始化。
+
+重新生成命令：
+```bash
+python tools/build_ep3_init_ckpt.py configs/ep3/r1.py \
+    --base-ckpt work_dirs/ep1_r1/epoch_20_ema.pth --out ckpts/ep3_init.pth
+python tools/build_ep3_init_ckpt.py configs/ep3/r2.py \
+    --base-ckpt work_dirs/ep1_r1/epoch_20_ema.pth --out ckpts/ep3_init_dwsep.pth
+```
+
+## 4. 训练与验证
+
+```bash
+# 主配置（标准 head）
+bash tools/dist_train.sh configs/ep3/r1.py 4 --work-dir work_dirs/ep3_r1
+# 轻量 dwsep head
+bash tools/dist_train.sh configs/ep3/r2.py 4 --work-dir work_dirs/ep3_r2
+# 无深度监督消融
+bash tools/dist_train.sh configs/ep3/r3.py 4 --work-dir work_dirs/ep3_r3
+
+# 验证（检测 mAP/NDS + occ mIoU；3 帧截断推理，速度慢于部署缓存推理）
+python ep1_tools/validate_ckpt.py configs/ep3/r1.py \
+    work_dirs/ep3_r1/epoch_20_ema.pth val/ep3_r1/
+```
+
+## 5. 已做的 smoke test
+
+- MobileNetV4 预训练权重全量参数匹配加载（456 tensors，忽略 classifier），
+  256×704 输出 `[2,160,16,44]` / `[2,960,8,22]`；`fuse_bn()` 前后输出
+  max diff ~5e-5，折叠后无 BN 层；
+- `BEVSharedTemporalFusion`：identity warp 误差 0；零初始化输出与当前
+  shared 特征误差 0；mask=0 输出严格等于当前；反向梯度正常；
+- 3 帧数据 pipeline：`idx=0` mask[0,0]，`idx=1` mask[1,0]，`idx=2` mask[1,1]，
+  `prev2_img_inputs` 形状与 prev 一致，occ GT `(128,128,16)`、`gt_depth
+  [6,256,704]`，bda 含随机旋转/缩放/平移；
+- r1/r2 初始化权重 strict load 通过；GPU 单样本 forward+backward（r1/r2）
+  全部 loss 有限、所有可训练参数有有限梯度（含 shared_temporal_fusion
+  out_conv 梯度）、峰值显存约 1.4~1.6GB（B=1）；
+- `ep1_tools/validate_ckpt.py ... --max-frames 2` 端到端验证通过；
+- r2 dwsep head 参数量 43,156（标准 head 306,900），heatmap bias=-2.19。
+
+## 6. 注意事项
+
+- 递归融合训练是 3 帧截断（state 在 t-2 处截断为单帧 shared），部署时缓存
+  `fused64` 会累积更长历史，存在轻微训练/推理历史长度差异；若需要严格一致，
+  可后续做顺序状态缓存/更长展开，或按固定间隔重置缓存；
+- `r1/r2` 需要从新的 MobileNetV4/FPN/head 训练足够轮数（20 epochs 起步）；
+  5 轮这种短微调不足以看到新 backbone/增广收益；
+- 目标 mAP 37/mIoU 35 需要训练+调参验证，尤其稀有类；可据验证结果调整
+  `class_weight`、aug 强度、depth weight、CBGS 等；
+- 部署前需在导出脚本中接入时序 wrapper + `backbone.fuse_bn()`，并保证
+  ONNX 计算量 <100ms 预算；当前 `export_onnx.py` 仅支持单帧模型。

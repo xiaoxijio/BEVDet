@@ -30,6 +30,49 @@ def _get_gaussian_kernel(diameter):
     return kernel
 
 
+class _DSConvBlock(nn.Module):
+    """轻量 depthwise-separable 3x3 卷积块（无 BN，标准算子，适合 NPU）。"""
+
+    def __init__(self, in_ch, out_ch, kernel_size=3):
+        super(_DSConvBlock, self).__init__()
+        self.dw = nn.Conv2d(
+            in_ch,
+            in_ch,
+            kernel_size,
+            stride=1,
+            padding=kernel_size // 2,
+            groups=in_ch,
+            bias=True)
+        self.act1 = nn.ReLU(inplace=False)
+        self.pw = nn.Conv2d(in_ch, out_ch, 1, bias=True)
+        self.act2 = nn.ReLU(inplace=False)
+
+    def forward(self, x):
+        x = self.act1(self.dw(x))
+        x = self.act2(self.pw(x))
+        return x
+
+
+class _DSResidualBlock(nn.Module):
+    """depthwise 3x3 + pointwise 1x1 残差块（无 BN）。"""
+
+    def __init__(self, channels, kernel_size=3):
+        super(_DSResidualBlock, self).__init__()
+        self.dw = nn.Conv2d(
+            channels,
+            channels,
+            kernel_size,
+            stride=1,
+            padding=kernel_size // 2,
+            groups=channels,
+            bias=True)
+        self.act = nn.ReLU(inplace=False)
+        self.pw = nn.Conv2d(channels, channels, 1, bias=True)
+
+    def forward(self, x):
+        return x + self.pw(self.act(self.dw(x)))
+
+
 @HEADS.register_module()
 class SeparateHead(BaseModule):
     """SeparateHead for CenterHead.
@@ -59,6 +102,7 @@ class SeparateHead(BaseModule):
                  norm_cfg=dict(type='BN2d'),
                  bias='auto',
                  init_cfg=None,
+                 use_dw_sep=False,
                  **kwargs):
         assert init_cfg is None, 'To prevent abnormal initialization ' \
             'behavior, init_cfg is not allowed to be set'
@@ -70,31 +114,47 @@ class SeparateHead(BaseModule):
 
             conv_layers = []
             c_in = in_channels
-            for i in range(num_conv - 1):
+            if use_dw_sep:
+                # 轻量 depthwise-separable 分支：显存/计算量约为 3x3 Conv 的 1/8，
+                # 最后一层用 1x1 卷积输出；保持无 BN/标准算子
+                for i in range(num_conv - 1):
+                    conv_layers.append(
+                        _DSConvBlock(c_in, head_conv, kernel_size=final_kernel))
+                    c_in = head_conv
+                final_in = c_in if num_conv <= 1 else head_conv
                 conv_layers.append(
-                    ConvModule(
-                        c_in,
+                    nn.Conv2d(final_in, classes, 1, stride=1, padding=0,
+                              bias=True))
+            else:
+                for i in range(num_conv - 1):
+                    conv_layers.append(
+                        ConvModule(
+                            c_in,
+                            head_conv,
+                            kernel_size=final_kernel,
+                            stride=1,
+                            padding=final_kernel // 2,
+                            bias=bias,
+                            conv_cfg=conv_cfg,
+                            norm_cfg=norm_cfg))
+                    c_in = head_conv
+
+                conv_layers.append(
+                    build_conv_layer(
+                        conv_cfg,
                         head_conv,
+                        classes,
                         kernel_size=final_kernel,
                         stride=1,
                         padding=final_kernel // 2,
-                        bias=bias,
-                        conv_cfg=conv_cfg,
-                        norm_cfg=norm_cfg))
-                c_in = head_conv
-
-            conv_layers.append(
-                build_conv_layer(
-                    conv_cfg,
-                    head_conv,
-                    classes,
-                    kernel_size=final_kernel,
-                    stride=1,
-                    padding=final_kernel // 2,
-                    bias=True))
+                        bias=True))
             conv_layers = nn.Sequential(*conv_layers)
 
             self.__setattr__(head, conv_layers)
+            if head == 'heatmap':
+                # 构造时即设置 heatmap 初始 bias，保证自定义 head 未走 init_weights
+                # 也能从低前景概率稳定开始训练
+                conv_layers[-1].bias.data.fill_(init_bias)
 
             if init_cfg is None:
                 self.init_cfg = dict(type='Kaiming', layer='Conv2d')
@@ -305,7 +365,8 @@ class CenterHead(BaseModule):
                  bias='auto',
                  norm_bbox=True,
                  init_cfg=None,
-                 task_specific=True):
+                 task_specific=True,
+                 class_weight=None):
         assert init_cfg is None, 'To prevent abnormal initialization ' \
             'behavior, init_cfg is not allowed to be set'
         super(CenterHead, self).__init__(init_cfg=init_cfg)
@@ -323,16 +384,26 @@ class CenterHead(BaseModule):
         self.bbox_coder = build_bbox_coder(bbox_coder)
         self.num_anchor_per_locs = [n for n in num_classes]
         self.fp16_enabled = False
+        self.class_weight = class_weight
+        use_dw_sep = bool(separate_head.get('use_dw_sep', False))
 
         # a shared convolution
-        self.shared_conv = ConvModule(
-            in_channels,
-            share_conv_channel,
-            kernel_size=3,
-            padding=1,
-            conv_cfg=conv_cfg,
-            norm_cfg=norm_cfg,
-            bias=bias)
+        if use_dw_sep:
+            # 1x1 降维 + depthwise-separable 残差块：保留空间感受野同时大幅降低
+            # 128x128 BEV 特征上的 3x3 卷积计算量
+            self.shared_conv = nn.Sequential(
+                nn.Conv2d(in_channels, share_conv_channel, 1, bias=True),
+                nn.ReLU(inplace=False),
+                _DSResidualBlock(share_conv_channel, kernel_size=3))
+        else:
+            self.shared_conv = ConvModule(
+                in_channels,
+                share_conv_channel,
+                kernel_size=3,
+                padding=1,
+                conv_cfg=conv_cfg,
+                norm_cfg=norm_cfg,
+                bias=bias)
 
         self.task_heads = nn.ModuleList()
 
@@ -632,10 +703,24 @@ class CenterHead(BaseModule):
             cls_avg_factor = torch.clamp(
                 reduce_mean(heatmap_t.new_tensor(num_pos)),
                 min=1).item()
-            loss_heatmap = self.loss_cls(
-                preds_dict[0]['heatmap'],
-                heatmap_t,
-                avg_factor=cls_avg_factor)
+            if self.class_weight is not None:
+                cw = self.class_weight
+                if len(cw) > 0 and isinstance(cw[0], (list, tuple)):
+                    cw = cw[task_id]
+                cw = heatmap_t.new_tensor(cw).view(1, -1, 1, 1)
+                # 归一化到均值 1，保持 heatmap loss 总体尺度不变
+                cw = cw / cw.mean()
+                w = cw.expand_as(heatmap_t)
+                loss_heatmap = self.loss_cls(
+                    preds_dict[0]['heatmap'],
+                    heatmap_t,
+                    weight=w,
+                    avg_factor=cls_avg_factor)
+            else:
+                loss_heatmap = self.loss_cls(
+                    preds_dict[0]['heatmap'],
+                    heatmap_t,
+                    avg_factor=cls_avg_factor)
             target_box = anno_boxes[task_id].to(target_device)
             ind = inds[task_id].to(target_device)
             mask_t = masks[task_id].to(target_device)

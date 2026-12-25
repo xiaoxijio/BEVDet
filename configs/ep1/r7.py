@@ -2,7 +2,7 @@
 """ep1/r7：在 r1 基础上增加 LiDAR 深度监督（只改训练，不改推理/导出结构）。
 
 在 r1 基础上只改训练相关部分：
-  * 模型增加 ``depth_loss_weight=1.0``，在 forward_train 中对
+  * 模型增加 ``depth_loss_weight=0.05``，在 forward_train 中对
     LSSViewTransformerOnnx 的 depth softmax 输出（[B*6, 44, 16, 44]）与
     LiDAR 投影深度图做 BCE 监督（复用 BEVDepth 的 get_downsampled_gt_depth /
     get_depth_loss 逻辑，按 grid_config 的 59 个深度 bin 生成 one-hot 目标）；
@@ -51,7 +51,7 @@ bda_aug_conf = dict(
     flip_dy_ratio=0.5)
 file_client_args = dict(backend='disk')
 
-model = dict(depth_loss_weight=1.0)
+model = dict(depth_loss_weight=0.05)
 
 train_pipeline = [
     dict(

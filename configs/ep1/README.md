@@ -243,7 +243,7 @@ bash tools/dist_train.sh configs/ep1/r1.py 4 --work-dir work_dirs/ep1_r1
 | `r4.py` | view transformer | `depth_net` 前加 1 个零初始化 3×3 Conv(256→256) 残差块 | — | 18.86M | `ckpts/ep1_r1_to_r4.pth` |
 | `r5.py` | 图像 neck | 每个 lateral 1×1 卷积后加 1 个零初始化 3×3 Conv 残差 | — | 19.45M | `ckpts/ep1_r1_to_r5.pth` |
 | `r6.py` | 图像 neck + view transformer | `img_neck.out_channels` 256→320，`depth_net` 输入通道 256→320 | `out_channels` | 18.70M | `ckpts/ep1_r1_to_r6.pth` |
-| `r7.py` | 训练（仅 loss） | 增加 LiDAR 深度监督 BCE（`depth_loss_weight=1.0`） | `depth_loss_weight` | 18.27M | `ckpts/ep1_r1_to_r7.pth` |
+| `r7.py` | 训练（仅 loss） | 增加 LiDAR 深度监督 BCE（`depth_loss_weight=0.05`） | `depth_loss_weight` | 18.27M | `ckpts/ep1_r1_to_r7.pth` |
 | `r8.py` | 数据增广（检测+占用联合训练） | `BEVAug` 新增 occ 体素 GT 的 XY 旋转/缩放/翻转重采样（完整 200×200 GT 变换后中心裁剪 128）；恢复 BEV 旋转 ±22.5°、缩放 0.95~1.05 | `occ_rot_scale`、`occ_crop_size`、`occ_voxel_size` | 18.27M | `ckpts/ep1_r1_to_r8.pth` |
 
 ### 7.1 各变体说明
@@ -306,7 +306,7 @@ bash tools/dist_train.sh configs/ep1/r1.py 4 --work-dir work_dirs/ep1_r1
 
 **r7.py：LiDAR 深度监督（训练专用）**
 
-- `BEVDetDetOcc` 新增 `depth_loss_weight`（默认 0，关闭）；r7 设为 `1.0`。
+- `BEVDetDetOcc` 新增 `depth_loss_weight`（默认 0，关闭）；r7 设为 `0.05`（与官方 FlashOcc 一致）。
   `forward_train` 额外计算：
   `loss_depth = get_depth_loss(gt_depth, depth) * depth_loss_weight`，
   其中 `get_depth_loss` 复用 BEVDepth 的实现（`get_downsampled_gt_depth` 把
@@ -319,8 +319,14 @@ bash tools/dist_train.sh configs/ep1/r1.py 4 --work-dir work_dirs/ep1_r1
   后为 `[B, 6, 256, 704]`。
 - 模型结构/权重与 r1 完全相同，默认从 r1 最终权重 warm-start（`ckpts/ep1_r1_to_r7.pth`，
   由工具从 r1 ckpt 复制得到）；也可直接 `load_from` r1 的 `epoch_20.pth`。
-  深度 loss 权重 `model.depth_loss_weight` 可按训练情况调整（BEVDepth 默认
-  loss_depth_weight=3.0，这里初始取 1.0 做消融）。
+  深度 loss 权重 `model.depth_loss_weight` 可按训练情况调整。官方参考：
+  BEVDepth (`configs/bevdet/bevdet-r50-4d-depth-cbgs.py`) 默认
+  `loss_depth_weight=3.0`，但检测 loss 权重也放大 6 倍（cls=6.0/bbox=1.5）
+  且使用 ASPP DepthNet 从零训练；官方 FlashOcc/多任务配置
+  (`configs/bevdet_occ/bevdet-occ-r50-4d-stereo-24e.py`) 用
+  `loss_depth_weight=0.05`。r7 最初取 1.0 时 `loss_depth≈2.0`，占联合总
+  loss 约 70%，验证 mAP 下降 1.88 个点；现已改为 0.05 与 FlashOcc 对齐，
+  需重新训练验证。
 
 **r8.py：恢复 BEV 旋转/缩放增广的联合训练（修改 `loading.py` 的 `BEVAug`，仅数据增广）**
 

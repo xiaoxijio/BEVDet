@@ -36,12 +36,15 @@ colors_map = np.array(
 
 @DATASETS.register_module()
 class NuScenesDatasetOccpancy(NuScenesDataset):
-    def __init__(self, with_prev=False, **kwargs):
+    def __init__(self, with_prev=False, with_prev2=False, **kwargs):
         """参数：
             with_prev (bool): 是否在 get_data_info 中附带上一关键帧信息
-                （ep3 时序训练/验证使用）；默认 False，保持 ep1 单帧行为。
+                （时序训练/验证使用）；默认 False，保持 ep1 单帧行为。
+            with_prev2 (bool): 是否再附带上一帧的上一关键帧信息（ep3 递归
+                融合 3 帧截断展开训练使用）。
         """
         self.with_prev = with_prev
+        self.with_prev2 = with_prev2
         super(NuScenesDatasetOccpancy, self).__init__(**kwargs)
 
     def get_data_info(self, index):
@@ -82,6 +85,18 @@ class NuScenesDatasetOccpancy(NuScenesDataset):
                     has_prev = True
             input_dict['prev'] = prev_info
             input_dict['has_prev'] = 1.0 if has_prev else 0.0
+            if self.with_prev2:
+                has_prev2 = False
+                prev2_info = prev_info
+                if has_prev and index > 1:
+                    cand2 = self.data_infos[index - 2]
+                    if (cand2.get('scene_token') == info.get('scene_token')
+                            and cand2.get('timestamp', 0) <=
+                            prev_info.get('timestamp', 0)):
+                        prev2_info = cand2
+                        has_prev2 = True
+                input_dict['prev2'] = prev2_info
+                input_dict['has_prev2'] = 1.0 if has_prev2 else 0.0
         return input_dict
 
     def evaluate(self, occ_results, runner=None, show_dir=None, **eval_kwargs):

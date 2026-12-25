@@ -35,8 +35,12 @@ mAVE）；ep2 第一版不额外加速度预测任务，先单独验证 ego-moti
   `scene_token` 取 index-1 的上一关键帧 info（相机图像、sensor2ego、
   ego2global）。scene 首帧 `has_prev=0`。
 - 当前帧/上一帧图像使用相同的 resize/crop/flip/rotate 参数；BEV 增广矩阵
-  `bda` 共用同一份（ep2 默认仍沿用 ep1 的只翻转、rot=0、scale=1，因为占用
-  体素 GT 只能跟随翻转；warp 已考虑 bda 翻转）。
+  `bda` 共用同一份。`ep2/r1.py`、`r2_depth.py` 默认沿用 ep1 的只翻转、
+  rot=0、scale=1；`r3_rot_scale.py`、`r4_depth_rot_scale.py` 开启 BEV 旋转
+  ±22.5°/缩放 0.95~1.05，并复用 ep1/r8 的 occupancy 体素旋转/缩放逆映射
+  重采样（`LoadOccGTFromFile(crop_size=None)` + `BEVAug(occ_rot_scale=True,
+  occ_crop_size=128)`，完整 200×200 GT 变换后中心裁剪 128）。时序 warp 的
+  `M = G @ T @ G^-1` 显式包含 bda 旋转/缩放/翻转，当前/上一帧对齐一致。
 - **CBGS**：`configs/ep2/r1.py` 默认保留 `CBGSDataset`，以便和 r1 做控制变量
   对比，也避免去掉类别均衡后稀有类（trailer/construction_vehicle 等）进一步
   掉点。每个样本按原始 dataset index 独立取自己的上一帧，不依赖 batch 顺序，
@@ -45,7 +49,7 @@ mAVE）；ep2 第一版不额外加速度预测任务，先单独验证 ego-moti
   `with_prev=True`）即可，无需改代码。注意 CBGS 会把每 epoch 样本数扩到约
   12.3 万（约 4.4 倍）。
 
-## 3. 新增/修改文件
+## 3. 新增/修改文件与配置
 
 - `mmdet3d/models/necks/temporal_fusion.py`：`BEVTemporalFusion`，ego-motion
   warp 矩阵、标准 Gather 双线性 warp、零初始化门控融合。
@@ -54,19 +58,37 @@ mAVE）；ep2 第一版不额外加速度预测任务，先单独验证 ego-moti
 - `mmdet3d/datasets/pipelines/temporal_loading.py`：
   `PrepareTemporalImageInputs`，加载当前帧与上一帧图像/外参。
 - `mmdet3d/datasets/nuscenes_dataset_occ.py`：新增 `with_prev` 选项（默认
-  `False`，不影响 ep1/ep2）。
-- `configs/ep2/r1.py`：ep2 配置，warm-start `work_dirs/ep1_r1/epoch_20_ema.pth`，
-  5 epochs、lr=2e-4、第 5 epoch 降 lr（与 r2~r7 微调一致）。
+  `False`，不影响 ep1/ep2 单帧配置）。
+- 训练配置（均继承 `ep2/r1.py`，warm-start
+  `work_dirs/ep1_r1/epoch_20_ema.pth`，默认 5 epochs、lr=2e-4、第 5 epoch
+  降 lr，CBGS 保留）：
+
+| 配置 | 时序融合 | 深度监督 | BEV 旋转/缩放增广（含 occ） | 说明 |
+| --- | --- | --- | --- | --- |
+| `r1.py` | 有 | 无 | 无（仅翻转） | 基础时序融合配置 |
+| `r2_depth.py` | 有 | 有（`depth_loss_weight=0.05`） | 无（仅翻转） | 在 `r1` 上增加 `LoadPointsFromFile` + `PointToMultiViewDepth` 生成 `gt_depth`，当前帧 depth softmax 增加 LiDAR 深度 BCE；上一帧不计算深度 loss |
+| `r3_rot_scale.py` | 有 | 无 | 有（rot ±22.5°、scale 0.95~1.05） | `LoadOccGTFromFile(crop_size=None)` 加载完整 200×200 GT，`BEVAug(occ_rot_scale=True, occ_crop_size=128)` 变换后裁剪 128；时序 warp 使用同一 bda |
+| `r4_depth_rot_scale.py` | 有 | 有（`depth_loss_weight=0.05`） | 有（rot ±22.5°、scale 0.95~1.05） | `r2_depth` + `r3_rot_scale` 组合 |
 
 ## 4. 训练与验证
 
 训练（4 卡，bevdet 环境）：
 
 ```bash
+# r1：基础时序融合
 bash tools/dist_train.sh configs/ep2/r1.py 4 --work-dir work_dirs/ep2_r1
+# r2_depth：时序融合 + LiDAR 深度监督
+bash tools/dist_train.sh configs/ep2/r2_depth.py 4 \
+    --work-dir work_dirs/ep2_r2_depth
+# r3_rot_scale：时序融合 + BEV 旋转/缩放增广
+bash tools/dist_train.sh configs/ep2/r3_rot_scale.py 4 \
+    --work-dir work_dirs/ep2_r3_rot_scale
+# r4_depth_rot_scale：时序融合 + 深度监督 + BEV 旋转/缩放增广
+bash tools/dist_train.sh configs/ep2/r4_depth_rot_scale.py 4 \
+    --work-dir work_dirs/ep2_r4_depth_rot_scale
 ```
 
-验证（检测 mAP/NDS + occ mIoU）：
+验证（检测 mAP/NDS + occ mIoU，把配置/权重/输出目录对应替换即可）：
 
 ```bash
 python ep1_tools/validate_ckpt.py configs/ep2/r1.py \
@@ -74,6 +96,9 @@ python ep1_tools/validate_ckpt.py configs/ep2/r1.py \
 ```
 
 说明：
+- `r2_depth / r4_depth_rot_scale` 的深度 loss 权重使用 `0.05`（与官方
+  FlashOcc 配置一致；r7 最初用 1.0 时 depth loss 数值约 2.0，占联合总 loss
+  约 70%，导致验证 mAP 明显下降）。
 - `load_from` 加载 r1 EMA 权重时，日志会提示缺少 `temporal_fusion.*` 6 个
   新参数，这是预期的；它们保持初始值（其中 `out_conv` 为零，初始等价于 r1）。
 - 已做的 smoke test：
@@ -81,7 +106,12 @@ python ep1_tools/validate_ckpt.py configs/ep2/r1.py \
   - 真实 val 样本上，ep2 初始 BEV 特征与 r1 最大误差 0.0；修正
     `out_conv` 非零后，`has_prev=1` 时输出改变、`has_prev=0` 时与 r1 一致；
   - `ep1_tools/validate_ckpt.py configs/ep2/r1.py ... --max-frames 2`
-    端到端推理与 occ 评估通过。
+    端到端推理与 occ 评估通过；
+  - `r2_depth / r3_rot_scale / r4_depth_rot_scale` 配置解析、CBGS 数据集和
+    样本 pipeline 均验证通过：`gt_depth` 形状 `[6,256,704]`、occ 体素输出
+    `(128,128,16)`、`r3/r4` 样本 bda 带随机旋转/缩放；
+  - `r4_depth_rot_scale` 单样本 CPU `forward_train` 正常输出有限 loss：
+    `task0.*` 检测损失 + `loss_occ` + `loss_depth`（`depth_loss` 已生效）。
 - 训练算力约为单帧的 1.5 倍左右（上一帧走 no_grad 前向），加上 CBGS 每轮
   样本数较多；如果只想先快速看趋势，可临时减少 `max_epochs` 或做去 CBGS
   消融。

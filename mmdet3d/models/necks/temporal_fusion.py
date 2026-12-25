@@ -20,6 +20,7 @@
 """
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 
 from ..builder import NECKS
 
@@ -228,3 +229,98 @@ class BEVTemporalFusion(nn.Module):
             # 首帧没有上一帧时强制残差为 0，严格退化为单帧 r1
             delta = delta * mask
         return curr_feat + delta
+
+
+@NECKS.register_module()
+class BEVSharedTemporalFusion(BEVTemporalFusion):
+    """bev_encoder 之后的共享 BEV 时序融合（ep3，缓存上一帧融合后的 64x64 状态）。
+
+    数据流：
+      curr_shared = bev_encoder(curr_raw)              # [B,128,128,128]
+      cur64       = downsample(curr_shared)            # 卷积压缩到 64x64
+      prev64      = 上一帧融合后的 64x64 状态（缓存）
+      aligned64   = bilinear_warp(prev64, ego/bda)     # 标准 Gather warp
+      delta64     = gate_fusion(cur64, aligned64)      # 零初始化残差
+      fused64     = cur64 + mask * delta64             # 下一帧递归缓存该状态
+      shared_out  = curr_shared + upsample(delta64)    # 残差回填到 128x128
+    检测/占用头仍使用 128x128 的高分辨率共享 BEV 特征；时序递归状态为
+    64x64x128（fp32 约 2MB），warp/fusion 计算量比 128x128 小约 4 倍。
+    """
+
+    def __init__(self,
+                 channels=128,
+                 hidden_channels=64,
+                 use_gate=True,
+                 bev_lower=-51.2,
+                 bev_upper=51.2,
+                 feat_interval=0.8,
+                 state_stride=2,
+                 **kwargs):
+        state_interval = float(feat_interval) * int(state_stride)
+        super(BEVSharedTemporalFusion, self).__init__(
+            channels=channels,
+            hidden_channels=hidden_channels,
+            use_gate=use_gate,
+            bev_x_range=(bev_lower, bev_upper, state_interval),
+            bev_y_range=(bev_lower, bev_upper, state_interval))
+        self.state_stride = int(state_stride)
+        # 轻量下采样：depthwise 3x3 stride2 + pointwise 1x1（无 BN）
+        self.down_dw = nn.Conv2d(
+            channels,
+            channels,
+            3,
+            stride=self.state_stride,
+            padding=1,
+            groups=channels,
+            bias=True)
+        self.down_pw = nn.Conv2d(channels, channels, 1, bias=True)
+        self.up_mode = 'bilinear'
+
+    def downsample_feat(self, feat):
+        """把 128x128 共享 BEV 压缩到 64x64（卷积形式）。"""
+        return self.down_pw(self.down_dw(feat))
+
+    def _compute_delta(self, cur64, prev_aligned, has_prev=None):
+        """计算 64x64 上的门控残差（零初始化 out_conv 保证初始为 0）。"""
+        B = cur64.shape[0]
+        inp = torch.cat([cur64, prev_aligned], dim=1)
+        if has_prev is not None:
+            mask = has_prev.to(device=cur64.device, dtype=cur64.dtype)
+            mask = mask.reshape(B, 1, 1, 1)
+            prev_aligned = prev_aligned * mask
+            inp = torch.cat([cur64, prev_aligned], dim=1)
+        delta = self.out_conv(self.act(self.fuse_conv(inp)))
+        if self.gate_conv is not None:
+            delta = delta * torch.sigmoid(self.gate_conv(inp))
+        if has_prev is not None:
+            delta = delta * mask
+        return delta
+
+    def fuse_state(self, cur64, prev_state64, warp_mat, has_prev=None):
+        """在 64x64 状态上融合当前帧与上一帧融合状态，返回 (fused64, delta64)。"""
+        prev_aligned = self._bilinear_warp(prev_state64, warp_mat)
+        delta = self._compute_delta(cur64, prev_aligned, has_prev)
+        return cur64 + delta, delta
+
+    def forward(self, shared_curr, prev_state64, warp_mat, has_prev=None):
+        """融合当前共享 BEV 与上一帧融合状态。
+
+        参数：
+            shared_curr (Tensor): [B,128,128,128] bev_encoder 输出。
+            prev_state64 (Tensor): [B,128,64,64] 上一帧融合后的状态。
+            warp_mat (Tensor): [B,3,3] 当前帧 64x64 网格 -> 上一帧 64x64 网格。
+            has_prev (Tensor|None): [B] 或 [B,1]，首帧为 0。
+
+        返回：
+            shared_out (Tensor): [B,128,128,128] 融合后的共享 BEV 特征；
+            fused64 (Tensor): [B,128,64,64] 当前帧融合后的 64x64 状态（缓存给下一帧）。
+        """
+        cur64 = self.downsample_feat(shared_curr)
+        fused64, delta64 = self.fuse_state(
+            cur64, prev_state64, warp_mat, has_prev)
+        delta_up = F.interpolate(
+            delta64,
+            size=shared_curr.shape[-2:],
+            mode=self.up_mode,
+            align_corners=False)
+        return shared_curr + delta_up, fused64
