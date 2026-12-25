@@ -77,25 +77,32 @@ class LSSViewTransformerOnnx(LSSViewTransformer):
             self.depth_pre = None
 
     def forward(self, input, depth_from_lidar=None):
-        """depth_pre_residual=False 时完全走父类实现。"""
-        if self.depth_pre is None:
+        """前向返回 (bev_feat, depth_logits)。
+
+        注意：第二个返回值为 **未经过 softmax 的 depth logits**，供
+        ``get_depth_loss`` 用数值稳定的 softmax cross entropy 计算深度监督；
+        view_transform 内部仍然使用 softmax 概率做 voxel pooling，数学上与
+        原实现完全一致（推理图不包含 depth loss，导出不受影响）。
+        """
+        if self.with_depth_from_lidar:
+            # 兼容旧分支：该分支暂未使用 depth 监督，保持父类行为（返回概率）
             return super(LSSViewTransformerOnnx, self).forward(
                 input, depth_from_lidar)
-        assert not self.with_depth_from_lidar, \
-            'depth_pre_residual 暂不支持 with_depth_from_lidar=True'
         x = input[0]
         B, N, C, H, W = x.shape
         x = x.view(B * N, C, H, W)
-        # 先过 3x3 残差块（初始恒等），再过原来的 1x1 depth_net
-        x = self.depth_pre(x)
+        if self.depth_pre is not None:
+            # 先过 3x3 残差块（初始恒等），再过原来的 1x1 depth_net
+            x = self.depth_pre(x)
         if self.with_cp:
             x = checkpoint(self.depth_net, x)
         else:
             x = self.depth_net(x)
-        depth_digit = x[:, :self.D, ...]
+        depth_logits = x[:, :self.D, ...]
         tran_feat = x[:, self.D:self.D + self.out_channels, ...]
-        depth = depth_digit.softmax(dim=1)
-        return self.view_transform(input, depth, tran_feat)
+        depth_prob = depth_logits.softmax(dim=1)
+        bev_feat, _ = self.view_transform(input, depth_prob, tran_feat)
+        return bev_feat, depth_logits
 
     def get_downsampled_gt_depth(self, gt_depths):
         """把每像素的 LiDAR 深度下采样到特征图分辨率并编码为 one-hot 深度 bin。
@@ -136,27 +143,32 @@ class LSSViewTransformerOnnx(LSSViewTransformer):
         return gt_depths.float()
 
     @force_fp32()
-    def get_depth_loss(self, depth_labels, depth_preds):
-        """LiDAR 深度监督 BCE loss（训练专用，不影响推理/导出图）。
+    def get_depth_loss(self, depth_labels, depth_logits):
+        """LiDAR 深度监督 loss（训练专用，不影响推理/导出图）。
+
+        使用 softmax cross entropy（输入 raw logits），避免直接对 softmax
+        概率做 binary_cross_entropy 时概率接近 0/1 导致梯度爆炸（新
+        backbone/FPN 初始特征尺度较大时尤其明显）。
 
         参数：
             depth_labels (Tensor): [B, N, H_img, W_img] LiDAR 投影深度图。
-            depth_preds (Tensor): [B*N, D, H_feat, W_feat] 深度概率分布。
+            depth_logits (Tensor): [B*N, D, H_feat, W_feat] 深度 raw logits。
         返回：
             Tensor: 标量 loss（权重由检测器的 depth_loss_weight 控制）。
         """
         depth_labels = self.get_downsampled_gt_depth(depth_labels)
-        depth_preds = depth_preds.permute(0, 2, 3,
-                                          1).contiguous().view(-1, self.D)
+        depth_logits = depth_logits.permute(0, 2, 3,
+                                            1).contiguous().view(-1, self.D)
         fg_mask = torch.max(depth_labels, dim=1).values > 0.0
+        if int(fg_mask.sum().item()) == 0:
+            return depth_logits.sum() * 0.0
         depth_labels = depth_labels[fg_mask]
-        depth_preds = depth_preds[fg_mask]
+        depth_logits = depth_logits[fg_mask]
+        target = depth_labels.argmax(dim=1)
         with autocast(enabled=False):
-            depth_loss = F.binary_cross_entropy(
-                depth_preds,
-                depth_labels,
-                reduction='none',
-            ).sum() / max(1.0, fg_mask.sum())
+            depth_loss = F.cross_entropy(
+                depth_logits.float(), target, reduction='sum')
+            depth_loss = depth_loss / fg_mask.sum().float().clamp(min=1.0)
         return depth_loss
 
     def voxel_pooling_prepare_v2(self, coor):
