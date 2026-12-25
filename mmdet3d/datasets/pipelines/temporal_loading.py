@@ -57,8 +57,11 @@ class PrepareTemporalImageInputs(PrepareImageInputs):
 
     def get_temporal_inputs(self, results, flip=None, scale=None):
         curr = results['curr']
-        prev_info = results.get('prev', curr)
-        has_prev = float(results.get('has_prev', 1.0)) > 0.5
+        prev_info = results.get('prev', None)
+        has_prev = (prev_info is not None and
+                    float(results.get('has_prev', 0.0)) > 0.5)
+        if prev_info is None:
+            prev_info = curr
         has_prev_t = torch.tensor(
             [1.0 if has_prev else 0.0], dtype=torch.float32)
         if self.with_prev2:

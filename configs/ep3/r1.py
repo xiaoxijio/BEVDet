@@ -206,6 +206,20 @@ data = dict(
         with_prev2=True))
 
 load_from = 'ckpts/ep3_init.pth'
+# 前 3 个 epoch 时序融合分支被 SequentialControlHook 关闭，shared_temporal_fusion
+# 参数暂不参与前向/反传；DDP 默认 find_unused_parameters=False 会报错，必须打开。
+find_unused_parameters = True
 optimizer = dict(lr=2e-4)
 runner = dict(type='EpochBasedRunner', max_epochs=20)
 lr_config = dict(step=[16])
+
+# 训练策略：前 3 个 epoch 先关闭时序分支（只跑单帧，快速稳定新
+# backbone/FPN/head），epoch 3 起再打开 3 帧递归融合（节省早期约 3x 计算）
+custom_hooks = [
+    dict(
+        type='MEGVIIEMAHook',
+        init_updates=10560,
+        priority='NORMAL',
+        max_keep_ckpts=2),
+    dict(type='SequentialControlHook', temporal_start_epoch=2),
+]

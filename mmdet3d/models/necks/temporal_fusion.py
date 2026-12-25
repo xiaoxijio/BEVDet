@@ -129,7 +129,7 @@ class BEVTemporalFusion(nn.Module):
         M = G @ T @ torch.inverse(G)
         return M.float()
 
-    def _bilinear_warp(self, feat, warp_mat):
+    def _bilinear_warp(self, feat, warp_mat, flow=None):
         """用标准 Gather/乘加实现 BEV 特征的双线性 warp（零填充越界）。"""
         B, C, H, W = feat.shape
         device = feat.device
@@ -170,6 +170,11 @@ class BEVTemporalFusion(nn.Module):
         # 上一帧 BEV 特征索引：列坐标 u(x)，行坐标 v(y)
         u = prev_idx[:, :, 0] / w_h
         v = prev_idx[:, :, 1] / w_h
+        if flow is not None:
+            # flow: (B, 2, H, W)，单位为网格像素；通道 0 为 x/列偏移，1 为 y/行偏移
+            flow = flow.to(device=u.device, dtype=u.dtype).reshape(B, 2, H * W)
+            u = u + flow[:, 0]
+            v = v + flow[:, 1]
 
         u0 = torch.floor(u)
         v0 = torch.floor(v)
@@ -190,12 +195,19 @@ class BEVTemporalFusion(nn.Module):
         for di, dj, weight in corners:
             ui = u0i + di
             vi = v0i + dj
-            in_bounds = (ui >= 0) & (ui < W) & (vi >= 0) & (vi < H)
+            # 边界 mask：整数索引 ui>=0 等价于 (-ui)<1，避免导出 OMG 不支持的
+            # GreaterOrEqual / And；各条件转 float 后相乘（全部标准算子）
+            in_ui_ge = torch.lt(0 - ui, 1)
+            in_ui_lt = torch.lt(ui, W)
+            in_vi_ge = torch.lt(0 - vi, 1)
+            in_vi_lt = torch.lt(vi, H)
+            in_bounds = ((in_ui_ge.float() * in_ui_lt.float()) *
+                         (in_vi_ge.float() * in_vi_lt.float()))
             ui_c = ui.clamp(0, W - 1)
             vi_c = vi.clamp(0, H - 1)
             idx = (vi_c * W + ui_c).unsqueeze(1).expand(B, C, H * W)
             val = torch.gather(feat_flat, 2, idx)
-            w = weight * in_bounds.float()
+            w = weight * in_bounds
             out = out + val * w.unsqueeze(1)
         return out.view(B, C, H, W).to(feat_dtype)
 
@@ -255,6 +267,7 @@ class BEVSharedTemporalFusion(BEVTemporalFusion):
                  bev_upper=51.2,
                  feat_interval=0.8,
                  state_stride=2,
+                 use_flow=False,
                  **kwargs):
         state_interval = float(feat_interval) * int(state_stride)
         super(BEVSharedTemporalFusion, self).__init__(
@@ -275,6 +288,22 @@ class BEVSharedTemporalFusion(BEVTemporalFusion):
             bias=True)
         self.down_pw = nn.Conv2d(channels, channels, 1, bias=True)
         self.up_mode = 'bilinear'
+        # 可选：由当前/对齐后特征预测 2D 残差 flow（像素位移）做运动补偿；
+        # 最后一层零初始化，初始 flow=0，严格退化为仅 ego-motion 对齐
+        self.use_flow = bool(use_flow)
+        if self.use_flow:
+            self.flow_conv = nn.Sequential(
+                nn.Conv2d(channels * 2, hidden_channels, 1, bias=True),
+                nn.ReLU(inplace=False),
+                nn.Conv2d(hidden_channels, 2, 1, bias=True))
+            nn.init.zeros_(self.flow_conv[-1].weight)
+            nn.init.zeros_(self.flow_conv[-1].bias)
+
+    def init_weights(self):
+        super(BEVSharedTemporalFusion, self).init_weights()
+        if getattr(self, 'use_flow', False) and hasattr(self, 'flow_conv'):
+            nn.init.zeros_(self.flow_conv[-1].weight)
+            nn.init.zeros_(self.flow_conv[-1].bias)
 
     def downsample_feat(self, feat):
         """把 128x128 共享 BEV 压缩到 64x64（卷积形式）。"""
@@ -299,6 +328,11 @@ class BEVSharedTemporalFusion(BEVTemporalFusion):
     def fuse_state(self, cur64, prev_state64, warp_mat, has_prev=None):
         """在 64x64 状态上融合当前帧与上一帧融合状态，返回 (fused64, delta64)。"""
         prev_aligned = self._bilinear_warp(prev_state64, warp_mat)
+        if self.use_flow:
+            flow_in = torch.cat([cur64, prev_aligned], dim=1)
+            flow = 4.0 * torch.tanh(self.flow_conv(flow_in))
+            prev_aligned = self._bilinear_warp(
+                prev_state64, warp_mat, flow=flow)
         delta = self._compute_delta(cur64, prev_aligned, has_prev)
         return cur64 + delta, delta
 

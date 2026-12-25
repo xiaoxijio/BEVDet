@@ -539,6 +539,11 @@ def main():
     cfg = Config.fromfile(args.config)
     model = build_model(cfg.model, test_cfg=cfg.get('test_cfg'))
     load_checkpoint(model, args.checkpoint, map_location='cpu', strict=True)
+    # 新 MobileNetV4 backbone 训练时带 BN；导出前折叠进卷积，保证 ONNX 无
+    # BatchNormalization（OMG 部署链路只保留标准 Conv/Relu/Add）。
+    if hasattr(model, 'img_backbone') and hasattr(model.img_backbone, 'fuse_bn'):
+        model.img_backbone.fuse_bn()
+        print('Fused MobileNetV4 backbone BN for export', flush=True)
     model.eval()
 
     cfg.data.val.test_mode = True

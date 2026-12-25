@@ -4,6 +4,20 @@
 部署推理 <100ms（板端）。注意这是目标而非保证——最终指标取决于完整训练
 轮数和调参；本目录先给出完整可训练实现、初始化权重和消融配置。
 
+## 0. 我的判断：先跑单帧强基线，时序融合作为可选增强
+
+从证据看，BEVDet4D 主要提升 NDS/速度，mAP 基本不涨（官方 config 实际
+val：BEVDet-R50-CBGS 30.85/39.41 -> 4D 31.57/44.85，mAP 仅 +0.7）；
+而且递归融合 3 帧训练成本 ~3x、还有截断历史与部署长历史的轻微差异。
+要冲 mAP 37 / mIoU 35，优先级应该是：
+
+1. **新 backbone + 强增广 + 检测头/稀有类 + 训练轮数**（`r0_static.py`）；
+2. 单帧基础上再用 `r1/r2` 做时序微调/对比（验证 NDS/速度与 mAP 影响）；
+3. 如果时序有用，再试 `r4_flow.py` 的可学习运动补偿；否则不必强行用递归融合。
+
+`r0_static.py` 是我建议首先训练的主配置（无时序，单帧训练快 3 倍）；
+`r1/r2/r3/r4_flow` 用于时序/检测头/深度监督/flow 消融。
+
 ## 1. 相对 ep1/ep2 的主要改动
 
 ### 1.1 Backbone：MobileNetV4-Conv-Medium（timm 权重）
@@ -53,6 +67,21 @@ shared_out = shared_curr + upsample(delta64)      # 残差回填 128x128
   亮度/对比度/饱和度/色相扰动（`data_config['pmd']`，rate=0.5）；
 - 保留 CBGSDataset 类别均衡采样。
 
+### 1.3.1 其他训练/部署优化（本版主动加入）
+- **训练前 3 epoch 关闭时序预热**：`SequentialControlHook(temporal_start_epoch=2)`
+  前 3 个 epoch 只跑单帧（快速稳定新 backbone/FPN/head，节省约 3x 计算），
+  epoch 3 起再打开 3 帧递归；
+- **可学习 BEV flow 运动补偿（r4_flow）**：在 64×64 融合状态上用
+  `1x1 Conv(256→64)+ReLU+1x1 Conv(64→2)` 预测 2D 像素位移（零初始化，
+  初始严格等价 ego-motion warp），用标准 Gather 双线性 warp 对齐运动物体，
+  标准 Conv/ReLU/Tanh/Gather 算子可导出编译；
+- **GridMask 图像遮挡增广**（r0_static）：`use_grid_mask=True`，仅训练时随机
+  遮挡图像网格，提升遮挡/稀有目标鲁棒性，eval/导出自动跳过；
+- **初始化迁移工具**：MobileNetV4 预训练 + r1 共享下游（view transformer /
+  BEV encoder / head / occ head）同形状复制，降低从零训练成本；
+- **深度监督权重校准**：0.05（对齐官方 FlashOcc），
+  不再犯 r7 用 1.0 导致 loss_depth 主导联合 loss 的错误。
+
 ### 1.4 深度监督
 - `depth_loss_weight=0.05`（与官方 FlashOcc 对齐；r7 用 1.0 时
   loss_depth≈2.0 主导联合 loss 导致 mAP 掉 1.88，已确认问题）。
@@ -70,9 +99,11 @@ shared_out = shared_curr + upsample(delta64)      # 残差回填 128x128
 
 | 配置 | 检测头 | 深度监督 | 说明 |
 | --- | --- | --- | --- |
-| `r1.py` | 标准 CenterHead（从 r1 复制权重） | 0.05 | 主推全量配置：MobileNetV4 + FPN + 共享 BEV 递归时序融合 + 强增广 + 类别权重 |
-| `r2.py` | 轻量 depthwise-separable CenterHead | 0.05 | 更快的 head 架构（新 head 随机初始化，其余同 r1） |
-| `r3.py` | 标准 CenterHead | 0.0 | 关闭深度监督的消融，用于判断 depth 0.05 是否真正有收益 |
+| `r0_static.py` | 标准 CenterHead（从 r1 复制权重） | 0.05 | **建议先跑**：单帧强基线，MobileNetV4+FPN+强增广+GridMask+类别权重，无时序（训练最快） |
+| `r1.py` | 标准 CenterHead（从 r1 复制权重） | 0.05 | 全量时序配置：bev_encoder 后 64×64 共享 BEV 递归融合 + 前 3 epoch 时序关闭预热 |
+| `r2.py` | 轻量 depthwise-separable CenterHead | 0.05 | 更快检测头架构（新 head 随机初始化），其余同 r1 |
+| `r3.py` | 标准 CenterHead | 0.0 | 关闭深度监督的时序消融 |
+| `r4_flow.py` | 轻量 dwsep CenterHead | 0.05 | r2 + 可学习 BEV flow 运动补偿 |
 
 所有配置默认：20 epochs、lr=2e-4、`lr_config step=[16]`、CBGS、
 `with_prev=True, with_prev2=True`。训练成本约为单帧的 3 倍（t/t-1/t-2
@@ -96,17 +127,24 @@ python tools/build_ep3_init_ckpt.py configs/ep3/r1.py \
     --base-ckpt work_dirs/ep1_r1/epoch_20_ema.pth --out ckpts/ep3_init.pth
 python tools/build_ep3_init_ckpt.py configs/ep3/r2.py \
     --base-ckpt work_dirs/ep1_r1/epoch_20_ema.pth --out ckpts/ep3_init_dwsep.pth
+# 已额外生成：
+# ckpts/ep3_static_init.pth（r0_static）
+# ckpts/ep3_init_dwsep_flow.pth（r4_flow）
 ```
 
 ## 4. 训练与验证
 
 ```bash
-# 主配置（标准 head）
+# 建议先跑：单帧强基线（最快验证新 backbone/增广/head/稀有类收益）
+bash tools/dist_train.sh configs/ep3/r0_static.py 4 --work-dir work_dirs/ep3_r0_static
+# 全量时序配置（标准 head）
 bash tools/dist_train.sh configs/ep3/r1.py 4 --work-dir work_dirs/ep3_r1
 # 轻量 dwsep head
 bash tools/dist_train.sh configs/ep3/r2.py 4 --work-dir work_dirs/ep3_r2
 # 无深度监督消融
 bash tools/dist_train.sh configs/ep3/r3.py 4 --work-dir work_dirs/ep3_r3
+# 时序 + dwsep head + flow 运动补偿
+bash tools/dist_train.sh configs/ep3/r4_flow.py 4 --work-dir work_dirs/ep3_r4_flow
 
 # 验证（检测 mAP/NDS + occ mIoU；3 帧截断推理，速度慢于部署缓存推理）
 python ep1_tools/validate_ckpt.py configs/ep3/r1.py \
@@ -140,3 +178,57 @@ python ep1_tools/validate_ckpt.py configs/ep3/r1.py \
   `class_weight`、aug 强度、depth weight、CBGS 等；
 - 部署前需在导出脚本中接入时序 wrapper + `backbone.fuse_bn()`，并保证
   ONNX 计算量 <100ms 预算；当前 `export_onnx.py` 仅支持单帧模型。
+
+## 7. 额外验证（r0_static / r4_flow / temporal warmup）
+
+- `r0_static` 单帧 pipeline 输出 `img_inputs` 7 元组、occ GT `(128,128,16)`、
+  `gt_depth [6,256,704]`；`ckpts/ep3_static_init.pth` strict load 通过；
+- `r4_flow`：flow 最后一层零初始化，初始融合输出与当前特征误差 0；
+  非零 flow 会改变对齐采样结果（需 out_conv 非零时观测输出差异）；
+  `ckpts/ep3_init_dwsep_flow.pth` strict load 通过；
+- 时序预热：`model.set_temporal_enabled(False)` 时 `extract_feat` 走单帧
+  路径（不跑 prev/prev2），`True` 时恢复 3 帧递归；两种路径初始输出一致；
+- 所有新配置均可被 `Config.fromfile` 正确解析。
+
+## 8. 编译友好性检验（OMG 2.1.6 / LQ560ProV200）
+
+已完成 `omg --check` 验证，新增模块全部 NPU Supported：
+
+| 模型/模块 | OMG check 算子数 | Unsupported |
+|---|---:|---:|
+| MobileNetV4（`fuse_bn()` 后） | 131 | 0 |
+| `BEVSharedTemporalFusion`（无 flow） | 109 | 0 |
+| `BEVSharedTemporalFusion`（带 flow） | 214 | 0 |
+| `SeparateHead(use_dw_sep=True)`（dwsep head） | 36 | 0 |
+| 完整 `r0_static`（MobileNetV4+FPN+view transformer+BEV encoder+标准 CenterHead+occ head） | 230 | 0 |
+| 完整 `r4_flow` 时序模型（含 flow+dwsep+融合，部署 wrapper 接口） | 460 | 0 |
+
+修复与注意事项：
+
+- 发现并修复了 `_bilinear_warp` 中 `(ui >= 0) & (ui < W) & ...` 导出成 OMG
+  不支持的 `And` / `GreaterOrEqual` 的问题；现改为 `Less` 判断 + float 掩码
+  相乘，图中不再出现这两个算子；identity warp 误差仍为 0、首帧 mask 输出
+  严格等于当前特征。
+- MobileNetV4 训练时保留 BN，**导出前必须调用 `model.img_backbone.fuse_bn()`**；
+  `ep1_tools/export_onnx.py` 已自动检测并调用，折叠后 ONNX 无
+  BatchNormalization。`r0_static` 已用该脚本完整导出并通过 OMG check。
+- 时序模型训练图中的 `build_warp_matrix` 含 `torch.inverse` 等非部署算子
+  （只用于训练端生成对齐矩阵）；部署 wrapper 应把 `warp_mat` 作为外部输入
+  （CPU/预处理根据 ego pose + bda 计算），同时输入缓存的 `prev_state64`
+  [1,128,64,64] 和 `has_prev` [1,1]，输出检测结果、`occ_logits` 以及新的
+  `state64` [1,128,64,64] 供下一帧缓存。完整临时 wrapper 已通过编译检验，
+  正式部署导出脚本后续再接入校准数据生成。
+
+
+## 9. 训练前审查补充
+
+- ep3 时序配置（r1/r2/r3/r4）开启了 `SequentialControlHook` 前 3 个 epoch 关闭
+  时序分支预热，这期间 `shared_temporal_fusion.*` 参数不参与前向/反传；已在
+  `configs/ep3/r1.py`（r2/r3/r4 继承）加入 `find_unused_parameters = True`，
+  避免 DDP 因未使用参数报错/挂起。
+- `r0_static` 为单帧配置，不需要该选项。
+- 训练前已复核：merge 后 config 的 `cbgs` 外层仍为 `CBGSDataset`
+  （内层 `NuScenesDatasetOccpancy` 带 `with_prev/with_prev2=True`）、优化器为
+  AdamW lr=2e-4、warmup=200 iters、step=[16]、samples_per_gpu=16；
+  batch=2 collate 输出形状正确（`img_inputs/prev_img_inputs/prev2_img_inputs`
+  各 7 元组，带 batch 维；`gt_depth [B,6,256,704]`、occ GT `[B,128,128,16]`）。

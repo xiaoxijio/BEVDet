@@ -53,6 +53,11 @@ class BEVDetDetOccTemporal(BEVDetDetOcc):
         self.shared_temporal_fusion = builder.build_neck(
             shared_temporal_fusion) \
             if shared_temporal_fusion is not None else None
+        # 可被 SequentialControlHook 在训练早期关闭，先单帧预热 backbone/head
+        self.use_shared_temporal = True
+
+    def set_temporal_enabled(self, flag):
+        self.use_shared_temporal = bool(flag)
 
     def _extract_single_bev(self, img_inputs, with_grad=True):
         """单帧图像输入 -> raw BEV + depth（ep2 路径）。"""
@@ -119,6 +124,11 @@ class BEVDetDetOccTemporal(BEVDetDetOcc):
 
     def _extract_img_feat_shared(self, img, img_metas, **kwargs):
         """ep3：bev_encoder 之后的共享 BEV 递归时序融合（上一帧融合状态）。"""
+        if not self.use_shared_temporal:
+            # 训练早期时序关闭：直接走单帧，省掉 prev/prev2 两次 no_grad 前向
+            _, depth, _, shared_curr = self._extract_single_shared(
+                img, with_grad=True)
+            return [shared_curr], depth
         prev_inputs = _unwrap_nested(kwargs.get('prev_img_inputs'))
         prev2_inputs = kwargs.get('prev2_img_inputs', None)
         if prev2_inputs is not None:
