@@ -185,10 +185,10 @@ bash tools/dist_train.sh configs/ep3/r3.py 4 --work-dir work_dirs/ep3_r3
 bash tools/dist_train.sh configs/ep3/r4_flow.py 4 --work-dir work_dirs/ep3_r4_flow
 
 # 以下为 ep3/r1 EMA 微调实验（10 epoch，lr=1e-4）
-bash tools/dist_train.sh configs/ep3/r5_iou_rare.py 4 --work-dir work_dirs/ep3_r5_iou_rare
-bash tools/dist_train.sh configs/ep3/r6_depth_sweep.py 4 --work-dir work_dirs/ep3_r6_depth_sweep
-bash tools/dist_train.sh configs/ep3/r7_temporal2.py 4 --work-dir work_dirs/ep3_r7_temporal2
-bash tools/dist_train.sh configs/ep3/r8_fuse128.py 4 --work-dir work_dirs/ep3_r8_fuse128
+bash tools/dist_train.sh configs/ep3/r5_iou_rare.py 4 --work-dir work_dirs/ep3_r5
+bash tools/dist_train.sh configs/ep3/r6_depth_sweep.py 4 --work-dir work_dirs/ep3_r6
+bash tools/dist_train.sh configs/ep3/r7_temporal2.py 4 --work-dir work_dirs/ep3_r7
+bash tools/dist_train.sh configs/ep3/r8_fuse128.py 4 --work-dir work_dirs/ep3_r8
 
 # 验证（检测 mAP/NDS + occ mIoU；3 帧截断推理，速度慢于部署缓存推理）
 python ep1_tools/validate_ckpt.py configs/ep3/r1.py \
