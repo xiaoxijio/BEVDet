@@ -4,6 +4,7 @@ import copy
 import numpy as np
 import torch
 from mmcv.cnn import ConvModule, build_conv_layer
+from mmcv.ops import diff_iou_rotated_3d
 from mmcv.runner import BaseModule
 from torch import nn
 
@@ -366,7 +367,10 @@ class CenterHead(BaseModule):
                  norm_bbox=True,
                  init_cfg=None,
                  task_specific=True,
-                 class_weight=None):
+                 class_weight=None,
+                 reg_class_weight=None,
+                 iou_loss_weight=0.0,
+                 iou_loss_type='giou'):
         assert init_cfg is None, 'To prevent abnormal initialization ' \
             'behavior, init_cfg is not allowed to be set'
         super(CenterHead, self).__init__(init_cfg=init_cfg)
@@ -385,6 +389,18 @@ class CenterHead(BaseModule):
         self.num_anchor_per_locs = [n for n in num_classes]
         self.fp16_enabled = False
         self.class_weight = class_weight
+        # 可选：回归/L1 loss 按类别加权（与 class_weight 相互独立，默认 None
+        # 保持原行为；用于缓解 construction/trailer/bicycle 等稀有类样本回归
+        # 梯度被多数类淹没）。注意这里不做归一化，调用方可自行给相对权重。
+        self.reg_class_weight = reg_class_weight
+        # 可选：解码后 3D box 的 Rotated IoU / GIoU 回归 loss（训练专用，
+        # 不改变推理图）；默认 0 关闭。
+        self.iou_loss_weight = float(iou_loss_weight)
+        self.iou_loss_type = str(iou_loss_type)
+        if self.iou_loss_type not in ('iou', 'giou'):
+            raise ValueError(
+                'iou_loss_type must be "iou" or "giou", got %r' %
+                (self.iou_loss_type,))
         use_dw_sep = bool(separate_head.get('use_dw_sep', False))
 
         # a shared convolution
@@ -504,7 +520,7 @@ class CenterHead(BaseModule):
                     - list[torch.Tensor]: Masks indicating which
                         boxes are valid.
         """
-        heatmaps, anno_boxes, inds, masks = multi_apply(
+        heatmaps, anno_boxes, inds, masks, anno_classes = multi_apply(
             self.get_targets_single, gt_bboxes_3d, gt_labels_3d)
         # Transpose heatmaps
         heatmaps = list(map(list, zip(*heatmaps)))
@@ -518,7 +534,9 @@ class CenterHead(BaseModule):
         # Transpose inds
         masks = list(map(list, zip(*masks)))
         masks = [torch.stack(masks_) for masks_ in masks]
-        return heatmaps, anno_boxes, inds, masks
+        anno_classes = list(map(list, zip(*anno_classes)))
+        anno_classes = [torch.stack(cls_) for cls_ in anno_classes]
+        return heatmaps, anno_boxes, inds, masks, anno_classes
 
     def get_targets_single(self, gt_bboxes_3d, gt_labels_3d):
         """Generate training targets for a single sample (CPU numpy 版)。
@@ -570,6 +588,7 @@ class CenterHead(BaseModule):
             flag2 += len(class_name)
 
         heatmaps, anno_boxes, inds, masks = [], [], [], []
+        anno_classes = []
         n_dim = 10 if self.with_velocity else 8
         for idx, _ in enumerate(self.task_heads):
             num_cls = len(self.class_names[idx])
@@ -579,6 +598,7 @@ class CenterHead(BaseModule):
             anno_box = np.zeros((max_objs, n_dim), dtype=np.float32)
             ind = np.zeros((max_objs,), dtype=np.int64)
             mask = np.zeros((max_objs,), dtype=np.uint8)
+            anno_cls = np.zeros((max_objs,), dtype=np.int64)
 
             num_objs = min(boxes.shape[0], max_objs)
             if num_objs > 0:
@@ -669,12 +689,84 @@ class CenterHead(BaseModule):
                     ind[valid_ks] = v_ci[:, 1] * feature_map_size[0] + \
                         v_ci[:, 0]
                     mask[valid_ks] = 1
+                    anno_cls[valid_ks] = v_cls
 
             heatmaps.append(torch.from_numpy(heatmap))
             anno_boxes.append(torch.from_numpy(anno_box))
             inds.append(torch.from_numpy(ind))
             masks.append(torch.from_numpy(mask))
-        return heatmaps, anno_boxes, inds, masks
+            anno_classes.append(torch.from_numpy(anno_cls))
+        return heatmaps, anno_boxes, inds, masks, anno_classes
+
+    def _decode_boxes_for_iou(self, box, ind, fm_w, out_factor, voxel_size,
+                              pc_range):
+        """把中心点编码的预测/目标解码成 [x,y,z,w,l,h,yaw]（米制）。
+
+        与 CenterPointBBoxCoder.decode 的坐标定义保持一致；仅用于训练阶段
+        IoU loss，不参与推理。
+        """
+        cell_x = (ind % fm_w).float()
+        cell_y = (ind // fm_w).float()
+        stride_x = float(out_factor) * float(voxel_size[0])
+        stride_y = float(out_factor) * float(voxel_size[1])
+        x = (cell_x + box[:, 0]) * stride_x + float(pc_range[0])
+        y = (cell_y + box[:, 1]) * stride_y + float(pc_range[1])
+        z = box[:, 2]
+        if self.norm_bbox:
+            dims = torch.exp(box[:, 3:6].clamp(min=-5.0, max=5.0))
+        else:
+            dims = box[:, 3:6]
+        yaw = torch.atan2(box[:, 6], box[:, 7])
+        return torch.cat(
+            [torch.stack([x, y, z], dim=1), dims, yaw.unsqueeze(1)], dim=1)
+
+    @staticmethod
+    def _box_aabb(box):
+        """旋转 3D 框的轴对齐包围盒 x/y/z min-max（用于 GIoU）。"""
+        x, y, z, w, l, h, yaw = box.split(1, dim=1)
+        cos, sin = torch.cos(yaw), torch.sin(yaw)
+        wx, ly = 0.5 * w, 0.5 * l
+        # 与 diff_iou_rotated 的 box2corners 相同的四角顺序
+        lx = torch.cat([wx, -wx, -wx, wx], dim=1)
+        lyc = torch.cat([ly, ly, -ly, -ly], dim=1)
+        cx = x + lx * cos - lyc * sin
+        cy = y + lx * sin + lyc * cos
+        xmin = cx.min(dim=1).values
+        xmax = cx.max(dim=1).values
+        ymin = cy.min(dim=1).values
+        ymax = cy.max(dim=1).values
+        z = z.reshape(-1)
+        h = h.reshape(-1)
+        zmin = z - 0.5 * h
+        zmax = z + 0.5 * h
+        return xmin, xmax, ymin, ymax, zmin, zmax
+
+    def _rotated_iou_loss(self, pred_box, target_box, weight, avg_factor):
+        """成对旋转 3D box 的 IoU/GIoU loss（支持 class weight）。"""
+        iou = diff_iou_rotated_3d(
+            pred_box.unsqueeze(0), target_box.unsqueeze(0))[0].clamp(0.0, 1.0)
+        if self.iou_loss_type == 'iou':
+            loss = 1.0 - iou
+        else:
+            p = self._box_aabb(pred_box)
+            t = self._box_aabb(target_box)
+            ex_min = torch.minimum(p[0], t[0])
+            ex_max = torch.maximum(p[1], t[1])
+            ey_min = torch.minimum(p[2], t[2])
+            ey_max = torch.maximum(p[3], t[3])
+            ez_min = torch.minimum(p[4], t[4])
+            ez_max = torch.maximum(p[5], t[5])
+            c_vol = ((ex_max - ex_min).clamp(min=1e-4) *
+                     (ey_max - ey_min).clamp(min=1e-4) *
+                     (ez_max - ez_min).clamp(min=1e-4))
+            p_vol = pred_box[:, 3] * pred_box[:, 4] * pred_box[:, 5]
+            t_vol = target_box[:, 3] * target_box[:, 4] * target_box[:, 5]
+            # 已知 iou=inter/union 且 union=p_vol+t_vol-inter
+            union = (p_vol + t_vol) / (1.0 + iou).clamp(min=1e-6)
+            giou = iou - (c_vol - union) / c_vol
+            loss = 1.0 - giou
+        loss = loss * weight
+        return loss.sum() / avg_factor
 
     def loss(self, gt_bboxes_3d, gt_labels_3d, preds_dicts, **kwargs):
         """Loss function for CenterHead.
@@ -688,7 +780,7 @@ class CenterHead(BaseModule):
         Returns:
             dict[str:torch.Tensor]: Loss of heatmap and bbox of each task.
         """
-        heatmaps, anno_boxes, inds, masks = self.get_targets(
+        heatmaps, anno_boxes, inds, masks, anno_classes = self.get_targets(
             gt_bboxes_3d, gt_labels_3d)
         loss_dict = dict()
         if not self.task_specific:
@@ -724,6 +816,7 @@ class CenterHead(BaseModule):
             target_box = anno_boxes[task_id].to(target_device)
             ind = inds[task_id].to(target_device)
             mask_t = masks[task_id].to(target_device)
+            anno_cls_t = anno_classes[task_id].to(target_device)
             # reconstruct the anno_box from multiple reg heads
             preds_dict[0]['anno_box'] = torch.cat(
                 (
@@ -748,6 +841,13 @@ class CenterHead(BaseModule):
             mask *= isnotnan
             code_weights = self.train_cfg['code_weights']
             bbox_weights = mask * mask.new_tensor(code_weights)
+            if self.reg_class_weight is not None:
+                rw = self.reg_class_weight
+                if len(rw) > 0 and isinstance(rw[0], (list, tuple)):
+                    rw = rw[task_id]
+                rw = target_box.new_tensor(rw)
+                rw = rw[anno_cls_t].view(target_box.size(0), target_box.size(1), 1)
+                bbox_weights = bbox_weights * rw
             if self.task_specific:
                 name_list = ['xy', 'z', 'whl', 'yaw', 'vel']
                 clip_index = [0, 2, 3, 6, 8, 10]
@@ -774,6 +874,40 @@ class CenterHead(BaseModule):
                     pred, target_box, bbox_weights, avg_factor=num)
                 loss_dict['loss'] += loss_bbox
                 loss_dict['loss'] += loss_heatmap
+
+            # 可选：解码后 3D box 的旋转 IoU/GIoU loss（仅训练，推理图不变）
+            if self.iou_loss_weight > 0:
+                valid = (mask_t > 0) & torch.isfinite(target_box).all(dim=-1) & \
+                    torch.isfinite(pred).all(dim=-1)
+                if valid.any():
+                    pred_v = pred[valid]
+                    target_v = target_box[valid]
+                    ind_v = ind[valid]
+                    cls_v = anno_cls_t[valid]
+                    grid_size = self.train_cfg['grid_size']
+                    out_factor = float(self.train_cfg['out_size_factor'])
+                    fm_w = int(grid_size[0]) // int(out_factor)
+                    voxel_size = self.train_cfg['voxel_size']
+                    pc_range = self.train_cfg['point_cloud_range']
+                    pred_box = self._decode_boxes_for_iou(
+                        pred_v, ind_v, fm_w, out_factor, voxel_size, pc_range)
+                    tgt_box = self._decode_boxes_for_iou(
+                        target_v, ind_v, fm_w, out_factor, voxel_size,
+                        pc_range)
+                    if self.reg_class_weight is not None:
+                        rw = self.reg_class_weight
+                        if len(rw) > 0 and isinstance(rw[0], (list, tuple)):
+                            rw = rw[task_id]
+                        w_iou = target_v.new_tensor(rw)[cls_v]
+                    else:
+                        w_iou = target_v.new_tensor(1.0).expand(cls_v.numel())
+                    loss_iou = self._rotated_iou_loss(
+                        pred_box, tgt_box, w_iou, num + 1e-4)
+                    loss_dict[f'task{task_id}.loss_iou'] = \
+                        loss_iou * self.iou_loss_weight
+                else:
+                    loss_dict[f'task{task_id}.loss_iou'] = \
+                        pred.sum() * 0.0
 
         return loss_dict
 

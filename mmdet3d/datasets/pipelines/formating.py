@@ -137,9 +137,13 @@ class Collect3D(object):
                    'box_type_3d', 'img_norm_cfg', 'pcd_trans', 'sample_idx',
                    'pcd_scale_factor', 'pcd_rotation', 'pcd_rotation_angle',
                    'pts_filename', 'transformation_3d_flow', 'trans_mat',
-                   'affine_aug')):
+                   'affine_aug'),
+        optional_keys=()):
         self.keys = keys
         self.meta_keys = meta_keys
+        # 允许缺失的可选 key（例如时序预热阶段跳过 prev/prev2 加载时，
+        # Collect3D 不因缺少 prev_img_inputs/prev2_img_inputs 报 KeyError）
+        self.optional_keys = set(optional_keys)
 
     def __call__(self, results):
         """Call function to collect keys in results. The keys in ``meta_keys``
@@ -161,7 +165,10 @@ class Collect3D(object):
 
         data['img_metas'] = DC(img_metas, cpu_only=True)
         for key in self.keys:
-            data[key] = results[key]
+            if key in results:
+                data[key] = results[key]
+            elif key not in self.optional_keys:
+                data[key] = results[key]
         return data
 
     def __repr__(self):

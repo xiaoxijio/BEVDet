@@ -50,7 +50,8 @@ train_pipeline = [
         type='PrepareTemporalImageInputs',
         is_train=True,
         data_config=data_config,
-        with_prev2=True),
+        with_prev2=True,
+        num_threads=6),
     dict(type='LoadAnnotations'),
     dict(type='LoadOccGTFromFile', crop_size=None),
     dict(
@@ -69,7 +70,8 @@ train_pipeline = [
             'img_inputs', 'prev_img_inputs', 'prev2_img_inputs',
             'gt_bboxes_3d', 'gt_labels_3d', 'voxel_semantics',
             'mask_lidar', 'mask_camera'
-        ])
+        ],
+        optional_keys=['prev_img_inputs', 'prev2_img_inputs'])
 ]
 
 model = dict(depth_loss_weight=0.0)

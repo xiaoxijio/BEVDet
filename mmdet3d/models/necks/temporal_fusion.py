@@ -233,7 +233,11 @@ class BEVTemporalFusion(nn.Module):
             prev_aligned = prev_aligned * mask
 
         inp = torch.cat([curr_feat, prev_aligned], dim=1)
-        delta = self.out_conv(self.act(self.fuse_conv(inp)))
+        hidden = self.fuse_conv(inp)
+        if self.hidden_dw is not None:
+            # 零初始化 depthwise 残差，初始等价纯 1x1 融合
+            hidden = hidden + self.hidden_dw(hidden)
+        delta = self.out_conv(self.act(hidden))
         if self.gate_conv is not None:
             gate = torch.sigmoid(self.gate_conv(inp))
             delta = delta * gate
@@ -268,6 +272,7 @@ class BEVSharedTemporalFusion(BEVTemporalFusion):
                  feat_interval=0.8,
                  state_stride=2,
                  use_flow=False,
+                 use_hidden_dw=False,
                  **kwargs):
         state_interval = float(feat_interval) * int(state_stride)
         super(BEVSharedTemporalFusion, self).__init__(
@@ -277,16 +282,37 @@ class BEVSharedTemporalFusion(BEVTemporalFusion):
             bev_x_range=(bev_lower, bev_upper, state_interval),
             bev_y_range=(bev_lower, bev_upper, state_interval))
         self.state_stride = int(state_stride)
-        # 轻量下采样：depthwise 3x3 stride2 + pointwise 1x1（无 BN）
-        self.down_dw = nn.Conv2d(
-            channels,
-            channels,
-            3,
-            stride=self.state_stride,
-            padding=1,
-            groups=channels,
-            bias=True)
-        self.down_pw = nn.Conv2d(channels, channels, 1, bias=True)
+        # state_stride>1 时用轻量下采样：depthwise 3x3 stride2 + pointwise 1x1
+        # （无 BN）；state_stride==1 表示直接在共享 BEV 原分辨率（128×128）
+        # 上做 warp + 融合，不再降采样/上采样，也不创建下采样参数。
+        if self.state_stride > 1:
+            self.down_dw = nn.Conv2d(
+                channels,
+                channels,
+                3,
+                stride=self.state_stride,
+                padding=1,
+                groups=channels,
+                bias=True)
+            self.down_pw = nn.Conv2d(channels, channels, 1, bias=True)
+        else:
+            self.down_dw = None
+            self.down_pw = None
+        # 可选：在融合分支 hidden 通道上加一个 depthwise 3x3（零初始化，
+        # 初始与纯 1x1 融合等价）；state_stride==1 的 128×128 融合使用。
+        self.use_hidden_dw = bool(use_hidden_dw)
+        if self.use_hidden_dw:
+            self.hidden_dw = nn.Conv2d(
+                hidden_channels,
+                hidden_channels,
+                3,
+                padding=1,
+                groups=hidden_channels,
+                bias=True)
+            nn.init.zeros_(self.hidden_dw.weight)
+            nn.init.zeros_(self.hidden_dw.bias)
+        else:
+            self.hidden_dw = None
         self.up_mode = 'bilinear'
         # 可选：由当前/对齐后特征预测 2D 残差 flow（像素位移）做运动补偿；
         # 最后一层零初始化，初始 flow=0，严格退化为仅 ego-motion 对齐
@@ -304,9 +330,15 @@ class BEVSharedTemporalFusion(BEVTemporalFusion):
         if getattr(self, 'use_flow', False) and hasattr(self, 'flow_conv'):
             nn.init.zeros_(self.flow_conv[-1].weight)
             nn.init.zeros_(self.flow_conv[-1].bias)
+        if getattr(self, 'use_hidden_dw', False) and hasattr(self,
+                                                            'hidden_dw'):
+            nn.init.zeros_(self.hidden_dw.weight)
+            nn.init.zeros_(self.hidden_dw.bias)
 
     def downsample_feat(self, feat):
-        """把 128x128 共享 BEV 压缩到 64x64（卷积形式）。"""
+        """state_stride>1 时把共享 BEV 下采样；stride=1 时直接返回原特征。"""
+        if self.down_dw is None:
+            return feat
         return self.down_pw(self.down_dw(feat))
 
     def _compute_delta(self, cur64, prev_aligned, has_prev=None):
@@ -318,7 +350,11 @@ class BEVSharedTemporalFusion(BEVTemporalFusion):
             mask = mask.reshape(B, 1, 1, 1)
             prev_aligned = prev_aligned * mask
             inp = torch.cat([cur64, prev_aligned], dim=1)
-        delta = self.out_conv(self.act(self.fuse_conv(inp)))
+        hidden = self.fuse_conv(inp)
+        if self.hidden_dw is not None:
+            # 零初始化 depthwise 残差，初始等价纯 1x1 融合
+            hidden = hidden + self.hidden_dw(hidden)
+        delta = self.out_conv(self.act(hidden))
         if self.gate_conv is not None:
             delta = delta * torch.sigmoid(self.gate_conv(inp))
         if has_prev is not None:
@@ -349,12 +385,15 @@ class BEVSharedTemporalFusion(BEVTemporalFusion):
             shared_out (Tensor): [B,128,128,128] 融合后的共享 BEV 特征；
             fused64 (Tensor): [B,128,64,64] 当前帧融合后的 64x64 状态（缓存给下一帧）。
         """
-        cur64 = self.downsample_feat(shared_curr)
-        fused64, delta64 = self.fuse_state(
-            cur64, prev_state64, warp_mat, has_prev)
-        delta_up = F.interpolate(
-            delta64,
-            size=shared_curr.shape[-2:],
-            mode=self.up_mode,
-            align_corners=False)
-        return shared_curr + delta_up, fused64
+        cur_state = self.downsample_feat(shared_curr)
+        fused_state, delta = self.fuse_state(
+            cur_state, prev_state64, warp_mat, has_prev)
+        if delta.shape[-2:] != shared_curr.shape[-2:]:
+            delta_up = F.interpolate(
+                delta,
+                size=shared_curr.shape[-2:],
+                mode=self.up_mode,
+                align_corners=False)
+        else:
+            delta_up = delta
+        return shared_curr + delta_up, fused_state

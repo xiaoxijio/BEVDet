@@ -104,11 +104,23 @@ shared_out = shared_curr + upsample(delta64)      # 残差回填 128x128
 | `r2.py` | 轻量 depthwise-separable CenterHead | 0.05 | 更快检测头架构（新 head 随机初始化），其余同 r1 |
 | `r3.py` | 标准 CenterHead | 0.0 | 关闭深度监督的时序消融 |
 | `r4_flow.py` | 轻量 dwsep CenterHead | 0.05 | r2 + 可学习 BEV flow 运动补偿 |
+| `r5_iou_rare.py` | 标准 CenterHead | 0.05 | **r1 EMA 微调**：旋转 3D GIoU loss + 稀有类回归/heatmap 加权 + 放宽后处理 topK/score |
+| `r6_depth_sweep.py` | 标准 CenterHead | 0.10 | **r1 EMA 微调**：多 sweep LiDAR 稠密深度 GT + depth_pre 3x3 残差块 |
+| `r7_temporal2.py` | 标准 CenterHead | 0.05 | **r1 EMA 微调**：简化为 2 帧（current+prev，去掉 prev2/递归），数据 18→12 张图 |
+| `r8_fuse128.py` | 标准 CenterHead | 0.05 | **r1 EMA 微调**：继承 r7 2 帧 + 直接在 128×128 做轻量门控残差融合 |
 
-所有配置默认：20 epochs、lr=2e-4、`lr_config step=[16]`、CBGS、
-`with_prev=True, with_prev2=True`。训练成本约为单帧的 3 倍（t/t-1/t-2
-三帧前向 + 18 张图读取）；如资源有限可改小 `max_epochs`（如 12，step=[9]）
-或减小 `samples_per_gpu`（16 显存不足时改 8）。
+`r0_static/r1/r2/r3/r4_flow` 默认：20 epochs、lr=2e-4、`lr_config step=[16]`、
+CBGS、`with_prev=True, with_prev2=True`，初始化来自 `ckpts/ep3_*_init.pth`
+（MobileNetV4 预训练 backbone + **ep1/r1** EMA 同形状下游模块，并不是 ep3/r1）。
+训练成本约为单帧的 3 倍（t/t-1/t-2 三帧前向 + 18 张图读取）；如资源有限可改小
+`max_epochs`（如 12，step=[9]）或减小 `samples_per_gpu`（16 显存不足时改 8）。
+
+`r5~r8` 是**在 ep3/r1 训练完成后的 EMA 权重（work_dirs/ep3_r1/epoch_20_ema.pth）
+上微调**的后续实验，默认 10 epochs、lr=1e-4、step=[8]、不关闭时序预热 hook
+（`SequentialControlHook` 已移除，`find_unused_parameters=False`），初始化文件为
+`ckpts/ep3_r5_init.pth ~ ep3_r8_init.pth`（由 `tools/build_ep3_warmstart_ckpt.py`
+从 ep3/r1 EMA 生成，新增层零初始化）。ep3/r1 已经适配了 MobileNetV4/强增广/
+深度监督/时序融合，从它继续微调比重新从 ep1/r1 init 更合理，也更省训练时间。
 
 ## 3. 初始化权重
 
@@ -132,6 +144,32 @@ python tools/build_ep3_init_ckpt.py configs/ep3/r2.py \
 # ckpts/ep3_init_dwsep_flow.pth（r4_flow）
 ```
 
+### 3.1 r5~r8 的 warm-start 权重（从 ep3/r1 EMA 微调）
+
+r5~r8 不再从 ep1/r1 初始化，而是基于已经训练好的 ep3/r1 EMA 权重：
+```bash
+# 默认脚本一般不用重跑；对应 ckpts 已生成在服务器
+python tools/build_ep3_warmstart_ckpt.py configs/ep3/r5_iou_rare.py     --base-ckpt work_dirs/ep3_r1/epoch_20_ema.pth --out ckpts/ep3_r5_init.pth
+python tools/build_ep3_warmstart_ckpt.py configs/ep3/r6_depth_sweep.py     --base-ckpt work_dirs/ep3_r1/epoch_20_ema.pth --out ckpts/ep3_r6_init.pth
+python tools/build_ep3_warmstart_ckpt.py configs/ep3/r7_temporal2.py     --base-ckpt work_dirs/ep3_r1/epoch_20_ema.pth --out ckpts/ep3_r7_init.pth
+python tools/build_ep3_warmstart_ckpt.py configs/ep3/r8_fuse128.py     --base-ckpt work_dirs/ep3_r1/epoch_20_ema.pth --out ckpts/ep3_r8_init.pth
+```
+- r5/r7：544 keys 全部同名同形状复制；
+- r6：额外新增 `img_view_transformer.depth_pre.conv.{weight,bias}` 零初始化；
+- r8：不再创建 `shared_temporal_fusion.down_dw/down_pw`（拷贝其余 540 keys），新增
+  `shared_temporal_fusion.hidden_dw.{weight,bias}` 零初始化。
+
+### 3.2 为什么原有 ep3 配置都是 20 epoch？权重从哪来？
+
+- 原有 `r0~r4` 是**从 ep3 新初始化权重开始训练**的完整 20 epoch 实验：
+  MobileNetV4 ImageNet 预训练 backbone +（新建随机 FPN）+ 从 ep1/r1 EMA 复制
+  view transformer/BEV encoder/head/occ head；当时还没有 ep3/r1 权重，因此只能
+  从 ep1/r1 迁移，20 epoch 是为了让新 backbone/FPN/head 充分收敛并与 r1 公平对比。
+- 现在 ep3/r1 已经训练完成（mAP 31.92 / NDS 44.91 / occ mIoU 34.29，已知高于
+  r2 的 29.62/42.52/34.67，故后续精度实验建议直接以 r1 的标准头为基线），
+  新配置 `r5~r8` 都是 r1 的增量实验（loss/数据/融合改动），从 r1 EMA 微调
+  10 epoch 足够，不再从头训 20 轮。
+
 ## 4. 训练与验证
 
 ```bash
@@ -145,6 +183,12 @@ bash tools/dist_train.sh configs/ep3/r2.py 4 --work-dir work_dirs/ep3_r2
 bash tools/dist_train.sh configs/ep3/r3.py 4 --work-dir work_dirs/ep3_r3
 # 时序 + dwsep head + flow 运动补偿
 bash tools/dist_train.sh configs/ep3/r4_flow.py 4 --work-dir work_dirs/ep3_r4_flow
+
+# 以下为 ep3/r1 EMA 微调实验（10 epoch，lr=1e-4）
+bash tools/dist_train.sh configs/ep3/r5_iou_rare.py 4 --work-dir work_dirs/ep3_r5_iou_rare
+bash tools/dist_train.sh configs/ep3/r6_depth_sweep.py 4 --work-dir work_dirs/ep3_r6_depth_sweep
+bash tools/dist_train.sh configs/ep3/r7_temporal2.py 4 --work-dir work_dirs/ep3_r7_temporal2
+bash tools/dist_train.sh configs/ep3/r8_fuse128.py 4 --work-dir work_dirs/ep3_r8_fuse128
 
 # 验证（检测 mAP/NDS + occ mIoU；3 帧截断推理，速度慢于部署缓存推理）
 python ep1_tools/validate_ckpt.py configs/ep3/r1.py \
@@ -232,3 +276,85 @@ python ep1_tools/validate_ckpt.py configs/ep3/r1.py \
   AdamW lr=2e-4、warmup=200 iters、step=[16]、samples_per_gpu=16；
   batch=2 collate 输出形状正确（`img_inputs/prev_img_inputs/prev2_img_inputs`
   各 7 元组，带 batch 维；`gt_depth [B,6,256,704]`、occ GT `[B,128,128,16]`）。
+
+
+## 10. 新增微调配置 r5~r8（基于 ep3/r1 EMA，10 轮微调）
+
+基线参考（3090 val）：
+
+| 模型 | 参数量(Det head) | mAP | NDS | occ mIoU | mAVE |
+|---|---:|---:|---:|---:|---:|
+| ep3/r0 单帧标准头 | 306.9k | 0.2925 | 0.3930 | 32.79 | 0.8136 |
+| ep3/r1 时序标准头 | 306.9k | **0.3192** | **0.4491** | 34.29 | 0.4303 |
+| ep3/r2 时序 dwsep 头 | 43.2k | 0.2962 | 0.4252 | 34.67 | 0.4630 |
+
+r1 各类别平均 AP（4 个 distance threshold 平均）：car .533、barrier .527、
+traffic_cone .523、pedestrian .351、bus .316、motorcycle .262、truck .229、
+bicycle .202、trailer .177、construction_vehicle .072。mAP 主要被
+construction_vehicle/trailer/bicycle/truck/motorcycle 五类拉低，所以 r5~r8
+围绕稀有类定位/深度/融合/时序简化展开（现有 r0~r4 配置不改动）。
+
+### 10.1 `r5_iou_rare.py`
+
+- `CenterHead` 新增参数（默认关闭，不影响 r0~r4）：
+  - `iou_loss_weight=0.5`, `iou_loss_type='giou'`：对正样本解码后的 3D box
+    计算旋转 3D IoU / GIoU loss（训练专用，使用 `mmcv.ops.diff_iou_rotated_3d`，
+    仅 CUDA 训练可用，不进入导出图）；
+  - `reg_class_weight=[1.0,1.5,2.5,1.0,2.0,1.0,1.5,2.0,1.2,1.0]`：同时加权
+    回归 L1 正样本和 GIoU loss；
+  - `class_weight` 调整为 `[0.8,1.3,2.5,0.8,2.2,0.8,1.5,1.8,1.0,0.8]`；
+- 后处理放宽：`bbox_coder.max_num=1000, score_threshold=0.05` 和
+  `model.test_cfg.pts.score_threshold=0.05, pre_max_size=2000, post_max_size=1000,
+  max_per_img=1000`（仅后处理，部署需同步放宽 CPU NMS/topK 预算）；
+- 其余结构/数据/时序与 r1 完全一致。
+
+### 10.2 `r6_depth_sweep.py`
+
+- 训练 pipeline 增加 `LoadPointsFromMultiSweeps(sweeps_num=4, test_mode=True,
+  remove_close=True)`：用关键帧 + 最近 4 个 LiDAR sweep 生成更稠密的
+  `gt_depth`（实测单样本非零深度像素约 14.9k -> 47.9k）；
+- `img_view_transformer.depth_pre_residual=True`：在 1×1 depth_net 前加零初始化
+  3×3 depth 残差块（标准 Conv/ReLU/Add，可编译）；
+- `depth_loss_weight=0.10`（原 0.05；depth loss 用稳定 softmax CE）；
+- 如多 sweep 数据耗时明显，可把 `sweeps_num` 调小（2/0）。
+
+### 10.3 `r7_temporal2.py`
+
+- 去掉 prev2：数据集/pipeline `with_prev2=False`，每样本只读取 current+prev
+  12 张图（原 18 张），少一次 prev2 no_grad 前向；
+- 模型结构不变：缺少 prev2 时 `BEVSharedTemporalFusion` 自动用上一帧单帧
+  shared 特征作为 `prev_fused`（不再递归 t-2）；推理缓存上一帧单帧 shared BEV；
+- 用于验证“只用上一帧”与 3 帧递归的精度/速度差异。
+
+### 10.4 `r8_fuse128.py`
+
+- 继承 r7（2 帧、不再有 prev2）；`shared_temporal_fusion` 使用
+  `state_stride=1, use_hidden_dw=True`：
+  - 取消 128→64 下采样，直接在共享 BEV 128×128 上做 Gather warp 和门控残差融合；
+  - 融合分支：1×1 Conv(256→64) + 零初始化 depthwise 3×3 hidden 残差 + ReLU
+    + 1×1 Conv(64→128) × sigmoid gate，残差加回当前 shared128（初始等价）；
+  - 缓存状态为 128×128×128（fp32 8MB，原 64×64×128 为 2MB）；
+  - warp/融合计算约增加 4 倍，需重点测试板端 <100ms 延迟；导出/部署 wrapper 需
+    缓存上一帧 shared128 而非 fused64。
+- 初始化由 ep3/r1 EMA 复制融合 1×1 卷积/backbone/head 等，新增 hidden_dw 零初始化。
+
+### 10.5 新配置共同训练设置
+
+- `load_from = ckpts/ep3_r{5,6,7,8}_init.pth`（从 ep3/r1 epoch_20_ema 生成）；
+- `optimizer=AdamW, lr=1e-4`；`runner.max_epochs=10`；`lr_config.step=[8]`；
+- `custom_hooks` 只保留 `MEGVIIEMAHook(init_updates=3862, max_keep_ckpts=2)`，
+  不再使用 `SequentialControlHook`（时序从第 1 个 epoch 就开启，避免微调时
+  白加载 prev 或丢弃已学到的时序权重）；
+- `find_unused_parameters=False`（所有参数都参与前向）；
+- r5/r6 仍为 3 帧时序（18 张图），r7/r8 为 2 帧（12 张图）。
+
+### 10.6 已做的 smoke test
+
+- 四个新配置的 warm-start ckpt strict load `missing=0 unexpected=0`；
+- r6 单样本 `gt_depth`：`(6,256,704)`，非零像素 14859 -> 47978；
+- r7/r8 训练/验证 pipeline 只剩 `img_inputs` + `prev_img_inputs`，无
+  `prev2_img_inputs`，`Collect3D` 可选 key 正常；
+- r5 CPU（用可微 fake IoU op 替身）`forward_train` 正常产生
+  `task0.loss_iou`≈0.5 且可反向（真实训练使用 CUDA `diff_iou_rotated_3d`，
+  已单独验证该 op 前向/反向正常）；
+- r8 128×128 融合 CPU `forward_train` loss 全部有限，2 帧路径无 shape 错误。
