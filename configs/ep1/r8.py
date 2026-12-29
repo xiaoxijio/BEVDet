@@ -23,7 +23,8 @@
 
 初始化与训练：
   * 模型结构、损失（det + occ）、CBGS 与 r1 完全一致；默认从 r1 最终权重
-    warm-start 微调 5 epoch，第 5 个 epoch 学习率降为 0.1x（与 r2~r7 一致）。
+    warm-start 微调 10 epoch，lr=2e-4，step=[8]（第 9~10 epoch 降为 0.1x）。
+    已有 5 epoch 结果可用 --resume-from epoch_5.pth 继续训练剩余 5 epoch。
   * 由 build_ep1_variant_ckpt.py 从 r1 最终权重生成同名权重（结构不变）：
         python tools/build_ep1_variant_ckpt.py configs/ep1/r8.py \
             --base-ckpt work_dirs/ep1_r1/epoch_20.pth \
@@ -98,6 +99,6 @@ data = dict(
 # 从 r1 最终训练权重 warm-start 微调（结构不变）
 load_from = 'ckpts/ep1_r1_to_r8.pth'
 
-# 默认 5 个 epoch，第 5 个 epoch 学习率降为 0.1x
-runner = dict(type='EpochBasedRunner', max_epochs=5)
-lr_config = dict(step=[4])
+# 默认 10 个 epoch，lr=2e-4，step=[8]，第 9~10 epoch 降为 0.1x
+runner = dict(type='EpochBasedRunner', max_epochs=10)
+lr_config = dict(step=[8])

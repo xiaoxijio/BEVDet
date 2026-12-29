@@ -7,7 +7,7 @@ GridMask、class_weight、depth_loss_weight=0.05、64x64 共享 BEV 递归时序
 新增的 shared_temporal_fusion 参数在加载 r1 权重后保持零初始化 out_conv，
 初始 forward 等价于单帧。
 
-初始化：`ckpt/r1.pth`（EfficientNetB0 + ep1/r1 下游模块）；与 ep3/r1 使用
+初始化：`work_dirs/ep1_r1/epoch_20_ema.pth`（EfficientNetB0 + ep1/r1 下游模块）；与 ep3/r1 使用
 r1 EMA 下游 + MobileNetV4 ImageNet backbone 初始化相对应。
 
 训练命令：
@@ -20,4 +20,4 @@ model = dict(
     img_neck=dict(in_channels=[112, 1280]),
 )
 
-load_from = 'ckpt/r1.pth'
+load_from = 'work_dirs/ep1_r1/epoch_20_ema.pth'

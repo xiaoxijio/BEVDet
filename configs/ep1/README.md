@@ -1,4 +1,4 @@
-# ep1：BEVDet(det) + FlashOCC(occ) 单帧联合模型（r1.py 基线 + r2~r8 改进变体）
+# ep1：BEVDet(det) + FlashOCC(occ) 单帧联合模型（r1.py 基线 + r2~r9 改进变体）
 
 本目录把两个优化后的 ONNX 合并成一个训练配置：
 
@@ -8,7 +8,7 @@
 目标模型单输入（`img [B*6, 3, 256, 704]`）同时输出 6 个检测图和 1 个 18 类占用预测，
 共享 **EfficientNetB0HZ backbone + CustomFPN + LSS view transformer + BEV encoder**。
 
-目录内训练配置：`r1.py` 为基线；`r2.py`~`r8.py` 为在 r1 基础上每次只改一处的
+目录内训练配置：`r1.py` 为基线；`r2.py`~`r9_class_weight.py` 为在 r1 基础上每次只改一处的
 精度/增广改进消融配置（详见第 7、8 节）。
 
 | 文件 | 说明 |
@@ -19,8 +19,9 @@
 | `r4.py` | view transformer `depth_net` 前加 3×3 Conv(256→256) 残差块 |
 | `r5.py` | 图像 neck 的 lateral 1×1 后加 3×3 Conv 残差 |
 | `r6.py` | 图像 neck `out_channels` 256→320（`depth_net` 输入通道同步 320） |
-| `r7.py` | 增加 LiDAR 深度监督 BCE（仅训练 loss，不改推理结构） |
-| `r8.py` | 仅数据增广：`BEVAug` 新增 occupancy 体素 GT 的旋转/缩放/翻转重采样，恢复 BEV 旋转 ±22.5°、缩放 0.95~1.05 的检测+占用联合训练 |
+| `r7.py` | 增加 LiDAR 深度监督（深度 0.05，仅训练 loss，不改推理结构；训练计划 10 epoch，step=[8]） |
+| `r8.py` | 仅数据增广：`BEVAug` 新增 occupancy 体素 GT 的旋转/缩放/翻转重采样，恢复 BEV 旋转 ±22.5°、缩放 0.95~1.05 的检测+占用联合训练；训练计划 10 epoch，step=[8] |
+| `r9_class_weight.py` | 仅类别加权：`pts_bbox_head.class_weight=[0.8,1.0,2.0,0.8,1.8,0.8,1.2,1.5,1.0,0.8]`（不改结构/增广/推理）；训练计划 10 epoch，step=[8] |
 
 ## 0. r1.py 的 voxel pooling 说明（BEVPoolv2 标准算子版）
 
@@ -225,7 +226,7 @@ bash tools/dist_train.sh configs/ep1/r1.py 4 --work-dir work_dirs/ep1_r1
   `sdk/main/component/media/npu/samples/app/BEVDet`（v2 异步双缓冲 + 半分辨率预处理 +
   分块池化，板端实测纯 NPU 执行 75.7ms、稳态流水线约 78–80ms/帧，README 见该目录）。
 
-## 7. 精度/增广改进变体配置（r2 ~ r8）
+## 7. 精度/增广改进变体配置（r2 ~ r9）
 
 > 所有变体都在 `r1.py` 基础上**只改一处**（`_base_ = ['./r1.py']`），
 > 所有变体继承 r1 的新几何：BEVDet 全范围 `±51.2m / 0.8m`（128×128）、
@@ -243,8 +244,9 @@ bash tools/dist_train.sh configs/ep1/r1.py 4 --work-dir work_dirs/ep1_r1
 | `r4.py` | view transformer | `depth_net` 前加 1 个零初始化 3×3 Conv(256→256) 残差块 | — | 18.86M | `ckpts/ep1_r1_to_r4.pth` |
 | `r5.py` | 图像 neck | 每个 lateral 1×1 卷积后加 1 个零初始化 3×3 Conv 残差 | — | 19.45M | `ckpts/ep1_r1_to_r5.pth` |
 | `r6.py` | 图像 neck + view transformer | `img_neck.out_channels` 256→320，`depth_net` 输入通道 256→320 | `out_channels` | 18.70M | `ckpts/ep1_r1_to_r6.pth` |
-| `r7.py` | 训练（仅 loss） | 增加 LiDAR 深度监督 BCE（`depth_loss_weight=0.05`） | `depth_loss_weight` | 18.27M | `ckpts/ep1_r1_to_r7.pth` |
+| `r7.py` | 训练（仅 loss） | 增加 LiDAR 深度监督（`depth_loss_weight=0.05`，logits softmax 交叉熵） | `depth_loss_weight` | 18.27M | `ckpts/ep1_r1_to_r7.pth` |
 | `r8.py` | 数据增广（检测+占用联合训练） | `BEVAug` 新增 occ 体素 GT 的 XY 旋转/缩放/翻转重采样（完整 200×200 GT 变换后中心裁剪 128）；恢复 BEV 旋转 ±22.5°、缩放 0.95~1.05 | `occ_rot_scale`、`occ_crop_size`、`occ_voxel_size` | 18.27M | `ckpts/ep1_r1_to_r8.pth` |
+| `r9_class_weight.py` | 训练（仅 loss） | 只增加稀有类 heatmap `class_weight`（car 0.8 / construction 2.0 / trailer 1.8 / bicycle 1.5 / motorcycle 1.2 等） | `class_weight` | 18.27M | `ckpts/ep1_r1_to_r9.pth` |
 
 ### 7.1 各变体说明
 
@@ -319,6 +321,11 @@ bash tools/dist_train.sh configs/ep1/r1.py 4 --work-dir work_dirs/ep1_r1
   后为 `[B, 6, 256, 704]`。
 - 模型结构/权重与 r1 完全相同，默认从 r1 最终权重 warm-start（`ckpts/ep1_r1_to_r7.pth`，
   由工具从 r1 ckpt 复制得到）；也可直接 `load_from` r1 的 `epoch_20.pth`。
+  训练计划已从 5 epoch 延长为 **10 epoch，lr=2e-4，step=[8]**（第 9~10 epoch 降为 0.1x）。
+- **旧 r7 epoch_5 说明**：2026-12-24 第一次 r7 训练（目录 `work_dirs/ep1/ep1_r7`）用的是
+  旧版 `depth_loss_weight=1.0` + softmax 概率 BCE，`loss_depth≈2.05` 占总 loss 70%，
+  验证 mAP 反而下降 1.88；该 checkpoint 已受旧深度权重影响，**不建议直接 resume**。
+  当前代码/配置已修正为 `0.05` + raw logits 交叉熵，建议从 r1 权重重新训练 10 epoch。
   深度 loss 权重 `model.depth_loss_weight` 可按训练情况调整。官方参考：
   BEVDepth (`configs/bevdet/bevdet-r50-4d-depth-cbgs.py`) 默认
   `loss_depth_weight=3.0`，但检测 loss 权重也放大 6 倍（cls=6.0/bbox=1.5）
@@ -352,13 +359,24 @@ bash tools/dist_train.sh configs/ep1/r1.py 4 --work-dir work_dirs/ep1_r1
   occ_crop_size=128, occ_voxel_size=0.4)`，输出仍为 `128×128×16`，后续
   loss/模型/导出接口与 r1 完全一致。
 - 初始化与训练：模型结构、损失（det+occ）、CBGS 均与 r1 相同；默认从 r1
-  最终权重 warm-start 微调 5 epoch，第 5 个 epoch 学习率降为 0.1x（与 r2~r7
-  一致），初始化权重 `ckpts/ep1_r1_to_r8.pth`。r8 只改训练数据增广，推理图
+  最终权重 warm-start 微调 **10 epoch，lr=2e-4，step=[8]**（第 9~10 epoch 学习率
+  降为 0.1x），初始化权重 `ckpts/ep1_r1_to_r8.pth`。已有 5 epoch 结果可用
+  `--resume-from .../epoch_5.pth` 继续训练剩余 5 epoch。r8 只改训练数据增广，推理图
   与 r1 相同，后续导出/编译/板端部署直接沿用 r1 流程加载 r8 权重即可。
+
+**r9_class_weight.py：仅增加稀有类 class_weight（训练专用）**
+
+- 相对 r1 只改 `model.pts_bbox_head.class_weight`（与 ep3/r0_static、ep4/r0_static 相同）：
+  `[0.8, 1.0, 2.0, 0.8, 1.8, 0.8, 1.2, 1.5, 1.0, 0.8]`，对应类别优先级
+  car/truck/construction_vehicle/bus/trailer/barrier/motorcycle/bicycle/pedestrian/traffic_cone。
+- 不改变模型结构、BEV 增广（仍只翻转）、CBGS、det/occ loss、`depth_loss_weight=0`，
+  推理图与 r1 完全一致；用于单独验证 class_weight 对稀有类 AP / 总 mAP 的贡献。
+- 初始化：从 r1 最终权重 warm-start（`ckpts/ep1_r1_to_r9.pth`，结构同 r1）；
+  训练计划 **10 epoch，lr=2e-4，step=[8]**。
 
 ### 7.2 初始化权重生成与训练命令（从 r1 最终训练结果 warm-start）
 
-**推荐做法：r2~r8 都直接从 r1 训练完成后的最终 checkpoint warm-start 微调**，
+**推荐做法：r2~r9 都直接从 r1 训练完成后的最终 checkpoint warm-start 微调**，
 不需要再从两个 ONNX 的初始化权重重新训 20 个 epoch。r1 的最终权重已经过
 20 epoch（det+occ 联合）训练，把它作为基座可以：
 
@@ -370,19 +388,22 @@ bash tools/dist_train.sh configs/ep1/r1.py 4 --work-dir work_dirs/ep1_r1
   与 r1 逐位一致；
 - r7 结构不变，直接复制 r1 权重后加深度监督继续微调；
 - r8 结构不变，直接复制 r1 权重（176 keys 全部同名同形状），在开启完整
-  BEV 旋转/缩放增广的数据上继续联合微调。
+  BEV 旋转/缩放增广的数据上继续联合微调；
+- r9 结构不变，直接复制 r1 权重，仅开启稀有类 class_weight 继续微调。
 
 r1 训练完成后（当前仍在训练），按下面命令生成各变体的 warm-start 权重
 （`--base-ckpt` 指向 r1 最终 checkpoint，可用 `work_dirs/ep1_r1/epoch_20.pth`
 或 `work_dirs/ep1_r1/latest.pth`）：
 
 ```bash
-# r1 训练完成后执行（示例用 epoch_20.pth，优先可用 latest.pth）
-R1_CKPT=work_dirs/ep1_r1/epoch_20.pth
-for i in 2 3 4 5 6 7 8; do
-  python tools/build_ep1_variant_ckpt.py configs/ep1/r$i.py \
-      --base-ckpt $R1_CKPT --out ckpts/ep1_r1_to_r$i.pth
-done
+# r1 训练完成后执行（当前实际路径 work_dirs/ep1/ep1_r1/epoch_20.pth）
+R1_CKPT=work_dirs/ep1/ep1_r1/epoch_20.pth
+python tools/build_ep1_variant_ckpt.py configs/ep1/r7.py \
+    --base-ckpt $R1_CKPT --out ckpts/ep1_r1_to_r7.pth
+python tools/build_ep1_variant_ckpt.py configs/ep1/r8.py \
+    --base-ckpt $R1_CKPT --out ckpts/ep1_r1_to_r8.pth
+python tools/build_ep1_variant_ckpt.py configs/ep1/r9_class_weight.py \
+    --base-ckpt $R1_CKPT --out ckpts/ep1_r1_to_r9.pth
 ```
 
 > 说明：工具默认基座仍是 `ckpts/ep1_onnx_init.pth`（从两个 ONNX 初始化），
@@ -396,9 +417,10 @@ done
 微调训练计划（各配置末尾已默认设置）：
 
 ```python
-# 从 r1 最终权重微调：默认 5 个 epoch，第 5 个 epoch 学习率降为 0.1x
-runner = dict(type='EpochBasedRunner', max_epochs=5)
-lr_config = dict(step=[4])
+# r7 / r8 / r9 从 r1 最终权重微调：10 个 epoch，lr=2e-4，step=[8]，
+# 第 9~10 epoch 学习率降为 0.1x（r2~r6 仍保留原 5 epoch 设置）
+runner = dict(type='EpochBasedRunner', max_epochs=10)
+lr_config = dict(step=[8])
 # 其余超参继承 r1：AdamW lr=2e-4、warmup 200、CBGS、samples_per_gpu=16（4 卡）
 ```
 
@@ -421,10 +443,15 @@ bash tools/dist_train.sh configs/ep1/r4.py 4 --work-dir work_dirs/ep1_r4
 bash tools/dist_train.sh configs/ep1/r5.py 4 --work-dir work_dirs/ep1_r5
 # r6 neck 320 通道
 bash tools/dist_train.sh configs/ep1/r6.py 4 --work-dir work_dirs/ep1_r6
-# r7 深度监督
-bash tools/dist_train.sh configs/ep1/r7.py 4 --work-dir work_dirs/ep1_r7
-# r8 旋转/缩放增广联合训练
-bash tools/dist_train.sh configs/ep1/r8.py 4 --work-dir work_dirs/ep1_r8
+# r7 深度监督（推荐用修正后的 0.05 配置从 r1 权重重训 10 epoch）
+bash tools/dist_train.sh configs/ep1/r7.py 4 --work-dir work_dirs/ep1/ep1_r7_v2
+# r8 旋转/缩放增广联合训练（已有 epoch_5 可续训，见下）
+bash tools/dist_train.sh configs/ep1/r8.py 4 \
+    --work-dir work_dirs/ep1/ep1_r8 \
+    --resume-from work_dirs/ep1/ep1_r8/epoch_5.pth
+# r9 仅 class_weight
+bash tools/dist_train.sh configs/ep1/r9_class_weight.py 4 \
+    --work-dir work_dirs/ep1/ep1_r9
 ```
 
 > 说明：服务器上 `ckpts/ep1_r1_to_r8.pth` 已从 r1 `epoch_20.pth` 生成；
@@ -548,16 +575,20 @@ BEVAug(bda_aug_conf=..., occ_rot_scale=True,
   `tools/build_ep1_variant_ckpt.py configs/ep1/r8.py --base-ckpt
   work_dirs/ep1_r1/epoch_20.pth --out ckpts/ep1_r1_to_r8.pth` 生成，
   176 keys 全部同名同形状复制，strict load 通过）；服务器上已生成；
-- 训练计划：5 epoch，lr=2e-4，第 5 epoch 降到 2e-5（`lr_config step=[4]`），
-  与 r2~r7 一致；可按需要增加 `max_epochs` 或降低学习率做更长训练。
+- 训练计划：**10 epoch，lr=2e-4，step=[8]**（第 9~10 epoch 降为 2e-5）。
+  已有旧 5 epoch 结果（`work_dirs/ep1/ep1_r8/epoch_5.pth`）可加
+  `--resume-from work_dirs/ep1/ep1_r8/epoch_5.pth` 接着训练剩余 5 epoch；
+  也可修改 `max_epochs`/`step` 做更长训练。
 
 ```bash
-# 训练（4 卡，bevdet 环境；r8 未加入正在运行的 r2~r7 队列，可单独提交）
-bash tools/dist_train.sh configs/ep1/r8.py 4 --work-dir work_dirs/ep1_r8
+# 训练（4 卡，bevdet 环境；已有 epoch_5 时续训到 10 epoch）
+bash tools/dist_train.sh configs/ep1/r8.py 4 \
+    --work-dir work_dirs/ep1/ep1_r8 \
+    --resume-from work_dirs/ep1/ep1_r8/epoch_5.pth
 
 # 验证（检测 mAP/NDS + occ mIoU，命令同 r1）
 python ep1_tools/validate_ckpt.py configs/ep1/r8.py \
-    work_dirs/ep1_r8/epoch_5_ema.pth val/ep1_r8/
+    work_dirs/ep1/ep1_r8/epoch_10_ema.pth val/ep1_r8/
 ```
 
 > r8 只改变训练数据增广，不改变模型结构和推理计算图；推理/导出/编译/板端

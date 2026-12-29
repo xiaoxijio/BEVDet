@@ -3,8 +3,8 @@
 
 在 r1 基础上只改训练相关部分：
   * 模型增加 ``depth_loss_weight=0.05``，在 forward_train 中对
-    LSSViewTransformerOnnx 的 depth softmax 输出（[B*6, 44, 16, 44]）与
-    LiDAR 投影深度图做 BCE 监督（复用 BEVDepth 的 get_downsampled_gt_depth /
+    LSSViewTransformerOnnx 的 raw depth logits 与 LiDAR 投影深度图做
+    softmax 交叉熵监督（复用 BEVDepth 的 get_downsampled_gt_depth /
     get_depth_loss 逻辑，按 grid_config 的 59 个深度 bin 生成 one-hot 目标）；
   * train_pipeline 在 BEVAug 之后增加 LoadPointsFromFile + PointToMultiViewDepth
     （downsample=1，按 grid_config 深度范围投影），Collect3D 增加 'gt_depth'；
@@ -12,6 +12,10 @@
     的权重 warm-start 微调（ckpts/ep1_r1_to_r7.pth，由 build_ep1_variant_ckpt.py
     从 r1 最终 ckpt 生成，结构不变等价于直接 load_from r1 的 epoch_20.pth）。
     也可改回 ckpts/ep1_onnx_init.pth 从 ONNX 权重从头训练。
+  * 训练计划：10 epoch 微调，lr=2e-4，step=[8]（第 9~10 epoch 降为 0.1x）。
+    注意：2026-12-24 旧的 5 epoch 训练使用的是旧版 depth_loss_weight=1.0
+    和 softmax 概率 BCE，loss 被 depth 主导；当前配置已修正为 0.05 + logits
+    交叉熵，建议从 r1 权重重新训练，不要直接 resume 旧 epoch_5。
 
 注意：深度监督 loss 只在训练时计算，不参与导出/编译；导出时模型图与 r1 相同。
 """
@@ -94,12 +98,11 @@ data = dict(
 
 # 默认从 r1 最终训练权重 warm-start 微调（生成命令见 README 第 7.2 节）：
 #   python tools/build_ep1_variant_ckpt.py configs/ep1/r7.py \
-#       --base-ckpt work_dirs/ep1_r1/epoch_20.pth --out ckpts/ep1_r1_to_r7.pth
+#       --base-ckpt work_dirs/ep1/ep1_r1/epoch_20.pth --out ckpts/ep1_r1_to_r7.pth
 # 如需从 ONNX 权重从头训练完整 20 epoch，把 load_from 改回 ckpts/ep1_onnx_init.pth
 # 并注释 / 删除下面的 runner 与 lr_config 覆盖即可。
 load_from = 'ckpts/ep1_r1_to_r7.pth'
 
-# 从 r1 最终权重微调：默认 5 个 epoch，第 5 个 epoch 学习率降为 0.1x，
-# 可按需要调整 max_epochs / step。
-runner = dict(type='EpochBasedRunner', max_epochs=5)
-lr_config = dict(step=[4])
+# 从 r1 最终权重微调：10 个 epoch，lr=2e-4，step=[8]，第 9~10 epoch 降为 0.1x。
+runner = dict(type='EpochBasedRunner', max_epochs=10)
+lr_config = dict(step=[8])

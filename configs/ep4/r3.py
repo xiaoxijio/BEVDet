@@ -14,4 +14,4 @@ model = dict(
     img_neck=dict(in_channels=[112, 1280]),
 )
 
-load_from = 'ckpt/r1.pth'
+load_from = 'work_dirs/ep1_r1/epoch_20_ema.pth'

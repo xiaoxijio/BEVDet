@@ -14,9 +14,9 @@ class_weight、depth_loss、共享 BEV 时序融合、训练计划均继承 ep3 
 
 | ep4 配置 | 来源 ep3 配置 | 说明 | 初始化 |
 | --- | --- | --- | --- |
-| `r0_static.py` | `ep3/r0_static.py` | 单帧强基线（无时序），20 epoch | `ckpt/r1.pth`（严格同结构） |
-| `r1.py` | `ep3/r1.py` | 单帧 + 共享 BEV 时序融合，20 epoch（新增，r3/r5~r8 的时序基线） | `ckpt/r1.pth`（缺失的 `shared_temporal_fusion.*` 保持零初始化 out_conv） |
-| `r3.py` | `ep3/r3.py` | 深度监督对照：`depth_loss_weight=0.0`，其余同 r1 | `ckpt/r1.pth` |
+| `r0_static.py` | `ep3/r0_static.py` | 单帧强基线（无时序），20 epoch | `work_dirs/ep1_r1/epoch_20_ema.pth`（严格同结构） |
+| `r1.py` | `ep3/r1.py` | 单帧 + 共享 BEV 时序融合，20 epoch（新增，r3/r5~r8 的时序基线） | `work_dirs/ep1_r1/epoch_20_ema.pth`（缺失的 `shared_temporal_fusion.*` 保持零初始化 out_conv） |
+| `r3.py` | `ep3/r3.py` | 深度监督对照：`depth_loss_weight=0.0`，其余同 r1 | `work_dirs/ep1_r1/epoch_20_ema.pth` |
 | `r5_iou_rare.py` | `ep3/r5_iou_rare.py` | 旋转 3D GIoU loss + 稀有类加权 + 放宽后处理，10 epoch | `ckpts/ep4_r5_init.pth` |
 | `r6_depth_sweep.py` | `ep3/r6_depth_sweep.py` | 多 sweep 稠密深度 GT + `depth_pre_residual` + depth_loss 0.10，10 epoch | `ckpts/ep4_r6_init.pth` |
 | `r7_temporal2.py` | `ep3/r7_temporal2.py` | 2 帧时序（current+prev，无 prev2），10 epoch | `ckpts/ep4_r7_init.pth` |
@@ -55,7 +55,7 @@ ep3/r5~r8 的配置继承 ep3/r1（含 `shared_temporal_fusion` 时序分支）�
 
 ```bash
 cd /home/fjm/tong/BEVDet
-# 基线：r0 单帧 / r1 时序 / r3 深度监督对照（均从 ckpt/r1.pth 初始化）
+# 基线：r0 单帧 / r1 时序 / r3 深度监督对照（均从 work_dirs/ep1_r1/epoch_20_ema.pth 初始化）
 bash tools/dist_train.sh configs/ep4/r0_static.py 4 --work-dir work_dirs/ep4_r0_static
 bash tools/dist_train.sh configs/ep4/r1.py 4 --work-dir work_dirs/ep4_r1
 bash tools/dist_train.sh configs/ep4/r3.py 4 --work-dir work_dirs/ep4_r3
