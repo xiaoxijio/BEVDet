@@ -163,4 +163,14 @@ custom_hooks = [
         init_updates=3862,
         priority='NORMAL',
         max_keep_ckpts=2),
+    # 每个 epoch 保存完 EMA 权重后自动做全量 val（检测 mAP/NDS + 占用 mIoU），
+    # 结果写到 val/<work_dir 相对 work_dirs 路径>/epoch_<N>/（如
+    # val/ep2/r1/epoch_3/validate_epoch_3_ema.json）。分布式训练仅 rank0 评估，
+    # 其余 rank 在 barrier 等待；interval/workers/out_dir 可按需调整。
+    dict(
+        type='PerEpochValidateHook',
+        priority='LOW',
+        interval=1,
+        checkpoint='ema',
+        workers=2),
 ]

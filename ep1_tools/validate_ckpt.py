@@ -11,6 +11,10 @@
 
 检测（nuScenes 官方协议）与占用（18 类 mIoU，mask_camera=True，
 GT 中心裁剪 128^3）始终一起评估。
+
+本文件同时提供 evaluate_dataset()，供训练时每 epoch 自动验证的
+PerEpochValidateHook（mmdet3d/core/hook/per_epoch_validate.py）复用，
+保证自动验证与命令行验证的数据流、指标和输出文件格式完全一致。
 """
 import argparse
 import json
@@ -99,14 +103,28 @@ def move_result_to_cpu(result):
     return out
 
 
-def main():
-    args = parse_args()
+def evaluate_dataset(model, dataset, out_dir, name, checkpoint_path=None,
+                     config_path=None, max_frames=0, workers=4):
+    """在已经加载好权重、位于 GPU 且处于 eval 模式的模型上做完整验证。
+
+    参数：
+        model: MMDataParallel 包装的 eval 模型（CUDA）。
+        dataset: build_dataset 构建好的 val/test 数据集（test_mode=True）。
+        out_dir (str): 结果输出目录。
+        name (str): 输出文件名后缀，生成 validate_<name>.json/.log。
+        checkpoint_path (str|None): 写入汇总 json 的权重路径（仅记录用）。
+        config_path (str|None): 写入汇总 json 的配置路径（仅记录用）。
+        max_frames (int): 只评估前 N 帧，0 表示全量（部分评估跳过 bbox 官方
+            mAP/NDS 评估，只算 occ mIoU）。
+        workers (int): val dataloader 进程数。
+
+    返回：
+        OrderedDict: 与 validate_<name>.json 内容一致的汇总结果。
+    """
     t_start = time.time()
     torch.manual_seed(0)
     np.random.seed(0)
 
-    name = osp.splitext(osp.basename(args.checkpoint))[0]
-    out_dir = args.out_dir if args.out_dir is not None else osp.join('val', name)
     out_dir = osp.abspath(out_dir)
     os.makedirs(out_dir, exist_ok=True)
     json_path = osp.join(out_dir, 'validate_%s.json' % name)
@@ -116,31 +134,18 @@ def main():
     orig_stdout = sys.stdout
     tee = Tee(orig_stdout)
     sys.stdout = tee
+    summary = None
     try:
         print('Validate config=%s checkpoint=%s out_dir=%s' % (
-            args.config, args.checkpoint, out_dir), flush=True)
+            config_path, checkpoint_path, out_dir), flush=True)
 
-        cfg = Config.fromfile(args.config)
-        cfg.model.pretrained = None
-        cfg.gpu_ids = [args.gpu_id]
-
-        cfg.data.test.test_mode = True
-        if cfg.data.test.get('samples_per_gpu', 1) > 1:
-            cfg.data.test.samples_per_gpu = 1
-        dataset = build_dataset(cfg.data.test)
         data_loader = build_dataloader(
-            dataset, samples_per_gpu=1, workers_per_gpu=args.workers,
+            dataset, samples_per_gpu=1, workers_per_gpu=workers,
             dist=False, shuffle=False)
 
-        model = build_model(cfg.model, test_cfg=cfg.get('test_cfg'))
-        load_checkpoint(model, args.checkpoint, map_location='cpu')
-        model.CLASSES = dataset.CLASSES
-        model = MMDataParallel(model.cuda(), device_ids=[args.gpu_id])
-        model.eval()
-
         total = len(dataset)
-        if args.max_frames > 0:
-            total = min(total, args.max_frames)
+        if max_frames > 0:
+            total = min(total, max_frames)
         print('Checkpoint loaded. Evaluating %d/%d val frames '
               '(bbox mAP/NDS + occ mIoU)...' % (total, len(dataset)), flush=True)
 
@@ -232,8 +237,8 @@ def main():
         summary['NDS'] = None if NDS is None else round(float(NDS), 4)
         summary['occ_mIoU'] = round(occ_miou, 2)
         summary['detail'] = OrderedDict(
-            config=osp.abspath(args.config),
-            checkpoint=osp.abspath(args.checkpoint),
+            config=osp.abspath(config_path) if config_path else '',
+            checkpoint=osp.abspath(checkpoint_path) if checkpoint_path else '',
             num_frames=total,
             infer_ms_per_frame=round(1000.0 * infer_time / total, 2),
             occ=OrderedDict(
@@ -251,20 +256,48 @@ def main():
         print('\nSaved summary: %s' % json_path)
     finally:
         sys.stdout = orig_stdout
-
-    # 写日志文件，并将 RESULT 结果块放在文件最开头
-    full = ''.join(tee.buf)
-    idx = full.find('================ RESULT ================')
-    if idx >= 0:
-        end = full.find('========================================', idx)
-        end = full.find('\n', end) + 1
-        result_block = full[idx:end]
-        log_text = result_block + '\n' + full
-    else:
-        log_text = full
-    with open(log_path, 'w') as f:
-        f.write(log_text)
+        # 写日志文件，并将 RESULT 结果块放在文件最开头
+        full = ''.join(tee.buf)
+        idx = full.find('================ RESULT ================')
+        if idx >= 0:
+            end = full.find('========================================', idx)
+            end = full.find('\n', end) + 1
+            result_block = full[idx:end]
+            log_text = result_block + '\n' + full
+        else:
+            log_text = full
+        with open(log_path, 'w') as f:
+            f.write(log_text)
     print('Saved log    : %s' % log_path)
+    return summary
+
+
+def main():
+    args = parse_args()
+    name = osp.splitext(osp.basename(args.checkpoint))[0]
+    out_dir = args.out_dir if args.out_dir is not None else osp.join('val', name)
+
+    cfg = Config.fromfile(args.config)
+    cfg.model.pretrained = None
+    cfg.gpu_ids = [args.gpu_id]
+
+    cfg.data.test.test_mode = True
+    if cfg.data.test.get('samples_per_gpu', 1) > 1:
+        cfg.data.test.samples_per_gpu = 1
+    dataset = build_dataset(cfg.data.test)
+
+    model = build_model(cfg.model, test_cfg=cfg.get('test_cfg'))
+    load_checkpoint(model, args.checkpoint, map_location='cpu')
+    model.CLASSES = dataset.CLASSES
+    model = MMDataParallel(model.cuda(), device_ids=[args.gpu_id])
+    model.eval()
+
+    evaluate_dataset(
+        model, dataset, out_dir, name,
+        checkpoint_path=args.checkpoint,
+        config_path=args.config,
+        max_frames=args.max_frames,
+        workers=args.workers)
 
 
 if __name__ == '__main__':

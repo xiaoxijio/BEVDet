@@ -91,6 +91,19 @@ python ep1_tools/validate_ckpt.py configs/ep2/r1.py \
 # 其余配置同 r1，替换 config / ckpt / 输出目录即可
 ```
 
+## 4.1 训练中每 epoch 自动验证
+
+`configs/ep2/r1.py` 的 `custom_hooks` 已挂 `PerEpochValidateHook`（ep2/r2~r7
+继承 r1 配置自动生效）：每个 epoch 保存完 `epoch_<N>_ema.pth` 后，rank0 自动
+加载该 EMA 权重做全量 val（与 `ep1_tools/validate_ckpt.py` 同一套数据流和
+指标），结果写到 `<out_dir>/epoch_<N>/validate_<ckpt_stem>.json/.log` 及
+`bbox/`；`out_dir` 默认由 work_dir 推导（`work_dirs/ep2/r1` -> `val/ep2/r1`，
+`work_dirs/ep2_r1` -> `val/ep2_r1`），也可在 hook 配置里显式指定 `out_dir`。
+评估前后会备份/恢复训练权重与 RNG 状态，不改变优化器参数引用，不干扰训练；
+分布式训练时其余 rank 在 barrier 等待（每轮约 10~15 分钟，可用 `interval`
+调整验证频率）。相关代码：`mmdet3d/core/hook/per_epoch_validate.py`，
+`ep1_tools/validate_ckpt.py::evaluate_dataset`。
+
 ## 5. 已做检查
 
 - 7 个配置均通过 `Config.fromfile` + `build_model`，train pipeline 无 `gt_depth`
