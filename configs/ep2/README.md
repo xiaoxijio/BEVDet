@@ -52,6 +52,9 @@ shared_out = shared_curr + upsample(delta64)    # 送回 128x128 检测/占用�
 | `r5_iou_rare.py` | 旋转 3D GIoU loss + 放宽验证后处理（score 0.05 / topK 1000），**无 class_weight** | 改进稀有类/定位的新方法 |
 | `r6_depth_aux.py` | 多 sweep 稠密深度 GT + `depth_grad_detach=True`（depth loss 只更新 depth_net，不回传共享 backbone/FPN），depth weight 0.05 | 改进版深度监督（针对 ep1/r7 失败原因） |
 | `r7_fuse128.py` | 融合状态从 64×64 提升到 128×128（`state_stride=1, use_hidden_dw=True`） | 高分辨率时序融合，验证小目标/精度上限（计算/缓存约 4×） |
+| `r8_gru.py` | r1 的门控残差换成纯卷积 ConvGRU（`BEVSharedTemporalGRUFusion`，1x1+dw3x3，cached state 仍 64×64） | 灵感 NeuralRecon / RecurrentBEV：单一递归隐状态 + reset/update 门，缓解重影 |
+| `r9_coarse_to_fine.py` | 在 r8 上加 32×32 粗层 ConvGRU 状态 + 粗→细 top-down 条件 + 粗层 occupancy 辅助 loss（`aux_coarse_weight=0.2`） | 灵感 NeuralRecon / BEVNeXt：coarse-to-fine 多尺度金字塔与粗层监督 |
+| `r10_costvol.py` | 在 r9 上加 64×64 局部 3×3 cost volume 预测残差 flow + 遮挡 gate | 灵感 SOLOFusion / MVSNet 代价体 + BEVNeXt 动态物体错位补偿 |
 
 共同训练设置：
 
@@ -81,7 +84,18 @@ bash tools/dist_train.sh configs/ep2/r5_iou_rare.py 4 --work-dir work_dirs/ep2_r
 bash tools/dist_train.sh configs/ep2/r6_depth_aux.py 4 --work-dir work_dirs/ep2_r6_depth_aux
 # 128x128 高分辨率融合
 bash tools/dist_train.sh configs/ep2/r7_fuse128.py 4 --work-dir work_dirs/ep2_r7_fuse128
+# 新融合三连（递进）：r8 ConvGRU -> r9 +coarse-to-fine -> r10 +cost volume
+bash tools/dist_train.sh configs/ep2/r8_gru.py 4 --work-dir work_dirs/ep2_r8_gru
+bash tools/dist_train.sh configs/ep2/r9_coarse_to_fine.py 4 --work-dir work_dirs/ep2_r9_coarse_to_fine
+bash tools/dist_train.sh configs/ep2/r10_costvol.py 4 --work-dir work_dirs/ep2_r10_costvol
 ```
+
+r8 → r9 → r10 为**递进关系**（`r9` 的 `_base_` 是 `r8`，`r10` 的 `_base_` 是 `r9`，
+配置只逐层增加 `shared_temporal_fusion` 字段，其余继承）；对比时可用
+r1 vs r8（ConvGRU）、r8 vs r9（coarse-to-fine + 粗层 aux）、r9 vs r10
+（cost volume 运动补偿 + 遮挡 gate）逐项消融。三者均继承 r1，自动挂
+`PerEpochValidateHook`，建议输出目录 `val/ep2_r8_gru/`、`val/ep2_r9_coarse_to_fine/`、
+`val/ep2_r10_costvol/`（或按 work_dir 自动推导）。
 
 ## 4. 验证命令
 

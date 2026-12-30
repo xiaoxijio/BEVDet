@@ -11,11 +11,13 @@ from .second_fpn import SECONDFPN
 from .view_transformer import LSSViewTransformer, LSSViewTransformerBEVDepth, \
     LSSViewTransformerBEVStereo
 from .view_transformer_onnx import LSSViewTransformerOnnx
-from .temporal_fusion import BEVTemporalFusion, BEVSharedTemporalFusion
+from .temporal_fusion import BEVTemporalFusion, BEVSharedTemporalFusion, \
+    BEVSharedTemporalGRUFusion
 
 __all__ = [
     'FPN', 'SECONDFPN', 'OutdoorImVoxelNeck', 'PointNetFPNeck', 'DLANeck',
     'LSSViewTransformer', 'CustomFPN', 'FPN_LSS', 'LSSViewTransformerBEVDepth',
     'LSSViewTransformerBEVStereo', 'LSSViewTransformerOnnx', 'BiFPNNeck',
-    'TaskResidualAdapter', 'BEVTemporalFusion', 'BEVSharedTemporalFusion'
+    'TaskResidualAdapter', 'BEVTemporalFusion', 'BEVSharedTemporalFusion',
+    'BEVSharedTemporalGRUFusion'
 ]

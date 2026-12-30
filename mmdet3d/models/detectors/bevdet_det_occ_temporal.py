@@ -30,6 +30,17 @@ def _unwrap_nested(x):
     return x
 
 
+def _detach_state(state):
+    """递归 detach 时序隐状态（支持 Tensor / tuple / list / dict）。"""
+    if isinstance(state, tuple):
+        return tuple(_detach_state(s) for s in state)
+    if isinstance(state, list):
+        return [_detach_state(s) for s in state]
+    if isinstance(state, dict):
+        return {k: _detach_state(v) for k, v in state.items()}
+    return state.detach()
+
+
 @DETECTORS.register_module()
 class BEVDetDetOccTemporal(BEVDetDetOcc):
     """带共享 BEV 特征级时序融合的检测+占用联合检测器。"""
@@ -170,8 +181,12 @@ class BEVDetDetOccTemporal(BEVDetDetOcc):
                 prev_fused64, _ = self.shared_temporal_fusion.fuse_state(
                     cur64_prev, cur64_prev2, warp_prev, has_prev2)
             else:
-                prev_fused64 = cur64_prev
-            prev_fused64 = prev_fused64.detach()
+                if hasattr(self.shared_temporal_fusion, 'init_state'):
+                    prev_fused64 = self.shared_temporal_fusion.init_state(
+                        cur64_prev)
+                else:
+                    prev_fused64 = cur64_prev
+            prev_fused64 = _detach_state(prev_fused64)
 
         # 当前帧带梯度前向
         _, depth, curr_parsed, shared_curr = self._extract_single_shared(
@@ -183,3 +198,54 @@ class BEVDetDetOccTemporal(BEVDetDetOcc):
         shared_out, _ = self.shared_temporal_fusion(
             shared_curr, prev_fused64, warp_curr, has_prev)
         return [shared_out], depth
+
+    def forward_train(self,
+                      points=None,
+                      img_metas=None,
+                      gt_bboxes_3d=None,
+                      gt_labels_3d=None,
+                      gt_labels=None,
+                      gt_bboxes=None,
+                      img_inputs=None,
+                      proposals=None,
+                      gt_bboxes_ignore=None,
+                      **kwargs):
+        """训练前向：除基类 det+occ loss 外，可选计算粗层 occupancy 辅助 loss。
+
+        当 shared_temporal_fusion 配置了 aux_coarse_weight>0（如 ep2/r9/r10）
+        且模型处于 train 模式时，fusion.forward 会把粗层隐状态中心 16x16 的
+        occupancy logits 暂存在 fusion.last_aux_logits 中，这里用下采样 8 倍
+        （[:, ::8, ::8, :]）的 occ GT 计算 BCE 辅助 loss（loss_occ_coarse）。
+        评估/导出时该分支不执行，不改变推理接口。
+        """
+        fusion = self.shared_temporal_fusion
+        if fusion is not None and hasattr(fusion, 'last_aux_logits'):
+            fusion.last_aux_logits = None
+        losses = super(BEVDetDetOccTemporal, self).forward_train(
+            points=points,
+            img_metas=img_metas,
+            gt_bboxes_3d=gt_bboxes_3d,
+            gt_labels_3d=gt_labels_3d,
+            gt_labels=gt_labels,
+            gt_bboxes=gt_bboxes,
+            img_inputs=img_inputs,
+            proposals=proposals,
+            gt_bboxes_ignore=gt_bboxes_ignore,
+            **kwargs)
+        weight = getattr(fusion, 'aux_coarse_weight', 0.0) \
+            if fusion is not None else 0.0
+        aux_pred = getattr(fusion, 'last_aux_logits', None) \
+            if fusion is not None else None
+        if (weight > 0 and aux_pred is not None and
+                self.occ_head is not None):
+            sem = kwargs.get('voxel_semantics')
+            mask_cam = kwargs.get('mask_camera')
+            if sem is not None and mask_cam is not None:
+                stride = int(sem.shape[1]) // int(aux_pred.shape[1])
+                if stride >= 1:
+                    sem_c = sem[:, ::stride, ::stride, :]
+                    mask_c = mask_cam[:, ::stride, ::stride, :]
+                    loss_aux = self.occ_head.loss(aux_pred, sem_c, mask_c)
+                    losses['loss_occ_coarse'] = \
+                        loss_aux['loss_occ'] * weight
+        return losses

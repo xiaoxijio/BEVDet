@@ -34,7 +34,8 @@ class BEVTemporalFusion(nn.Module):
                  hidden_channels=64,
                  use_gate=True,
                  bev_x_range=(-51.2, 51.2, 0.8),
-                 bev_y_range=(-51.2, 51.2, 0.8)):
+                 bev_y_range=(-51.2, 51.2, 0.8),
+                 build_layers=True):
         """
         参数：
             channels (int): 输入/输出 raw BEV 特征通道数（r1 为 64）。
@@ -55,23 +56,30 @@ class BEVTemporalFusion(nn.Module):
         self.upper_y = float(bev_y_range[1])
         self.interval_y = float(bev_y_range[2])
 
-        self.fuse_conv = nn.Conv2d(
-            channels * 2, hidden_channels, kernel_size=1, bias=True)
-        self.act = nn.ReLU(inplace=False)
-        self.out_conv = nn.Conv2d(
-            hidden_channels, channels, kernel_size=1, bias=True)
-        if use_gate:
-            self.gate_conv = nn.Conv2d(
-                channels * 2, channels, kernel_size=1, bias=True)
+        if build_layers:
+            self.fuse_conv = nn.Conv2d(
+                channels * 2, hidden_channels, kernel_size=1, bias=True)
+            self.act = nn.ReLU(inplace=False)
+            self.out_conv = nn.Conv2d(
+                hidden_channels, channels, kernel_size=1, bias=True)
+            if use_gate:
+                self.gate_conv = nn.Conv2d(
+                    channels * 2, channels, kernel_size=1, bias=True)
+            else:
+                self.gate_conv = None
+            # 零初始化残差输出，保证初始时融合结果严格等于当前帧单帧 BEV
+            self.init_weights()
         else:
+            self.fuse_conv = None
+            self.act = None
+            self.out_conv = None
             self.gate_conv = None
-        # 零初始化残差输出，保证初始时融合结果严格等于当前帧单帧 BEV
-        self.init_weights()
 
     def init_weights(self):
         """初始化融合层：残差输出置零，其他 1x1 Conv 使用默认初始化。"""
-        nn.init.zeros_(self.out_conv.weight)
-        nn.init.zeros_(self.out_conv.bias)
+        if self.out_conv is not None:
+            nn.init.zeros_(self.out_conv.weight)
+            nn.init.zeros_(self.out_conv.bias)
 
     def build_warp_matrix(self, curr_ego2global, prev_ego2global, bda):
         """计算当前帧 BEV 网格坐标 -> 上一帧 BEV 网格坐标的 3x3 仿射矩阵。
@@ -129,7 +137,8 @@ class BEVTemporalFusion(nn.Module):
         M = G @ T @ torch.inverse(G)
         return M.float()
 
-    def _bilinear_warp(self, feat, warp_mat, flow=None):
+    def _bilinear_warp(self, feat, warp_mat, flow=None,
+                      interval_x=None, interval_y=None):
         """用标准 Gather/乘加实现 BEV 特征的双线性 warp（零填充越界）。"""
         B, C, H, W = feat.shape
         device = feat.device
@@ -148,8 +157,8 @@ class BEVTemporalFusion(nn.Module):
         # 把米制坐标下的 warp 矩阵变换到网格索引坐标系：
         # idx_m = F (lower + interval * idx)，M_idx = inv(F) @ M @ F
         # 直接在索引坐标系计算可避免大坐标相减的浮点误差，也少几次运算
-        ix = self.interval_x
-        iy = self.interval_y
+        ix = self.interval_x if interval_x is None else float(interval_x)
+        iy = self.interval_y if interval_y is None else float(interval_y)
         F = torch.tensor(
             [[ix, 0.0, self.lower_x],
              [0.0, iy, self.lower_y],
@@ -397,3 +406,327 @@ class BEVSharedTemporalFusion(BEVTemporalFusion):
         else:
             delta_up = delta
         return shared_curr + delta_up, fused_state
+
+
+class ConvGRUCell(nn.Module):
+    """纯卷积 GRU 单元（1x1 pointwise + 可选 depthwise 3x3，无 BN）。
+
+    z = sigmoid(conv_z([x, h]))
+    r = sigmoid(conv_r([x, h]))
+    h_tilde = tanh(conv_h([x, r * h]))
+    h_new = (1 - z) * h + z * h_tilde
+    全部使用标准 Conv/Sigmoid/Tanh/Mul/Add 算子，便于 ONNX/NPU 编译。
+    """
+
+    def __init__(self, channels, use_dw=True):
+        super(ConvGRUCell, self).__init__()
+        self.channels = int(channels)
+        self.conv_z = self._make_conv(channels, use_dw)
+        self.conv_r = self._make_conv(channels, use_dw)
+        self.conv_h = self._make_conv(channels, use_dw)
+
+    @staticmethod
+    def _make_conv(channels, use_dw):
+        layers = [
+            nn.Conv2d(channels * 2, channels, kernel_size=1, bias=True)
+        ]
+        if use_dw:
+            layers.append(
+                nn.Conv2d(
+                    channels,
+                    channels,
+                    kernel_size=3,
+                    padding=1,
+                    groups=channels,
+                    bias=True))
+        return nn.Sequential(*layers)
+
+    def forward(self, x, h, mask=None):
+        inp = torch.cat([x, h], dim=1)
+        z = torch.sigmoid(self.conv_z(inp))
+        r = torch.sigmoid(self.conv_r(inp))
+        cand_in = torch.cat([x, r * h], dim=1)
+        h_tilde = torch.tanh(self.conv_h(cand_in))
+        h_new = (1.0 - z) * h + z * h_tilde
+        if mask is not None:
+            # 首帧/无历史帧：隐状态直接取当前帧单帧特征，等价单帧初始化
+            h_new = mask * h_new + (1.0 - mask) * x
+        return h_new
+
+
+@NECKS.register_module()
+class BEVSharedTemporalGRUFusion(BEVTemporalFusion):
+    """ep2/r8~r10：ConvGRU 共享 BEV 递归时序融合（可叠加 coarse-to-fine /
+    cost volume）。
+
+    r8：单尺度 64x64 ConvGRU 隐状态（NeuralRecon / RecurrentBEV 思路）。
+    r9：+ 32x32 粗层 ConvGRU 状态，上采样投影后作为 64x64 细层输入条件；
+        可选粗层 occupancy 辅助监督（aux_coarse_weight > 0）。
+    r10：+ 64x64 局部 cost volume 预测残差 flow 与遮挡 gate（SOLOFusion /
+        MVSNet 局部匹配代价体思路）。
+
+    递归状态：
+      * r8：Tensor [B, C, 64, 64]；
+      * r9/r10：(fine [B, C, 64, 64], coarse [B, C, 32, 32]) 二元组。
+    out_conv 零初始化，初始 forward 输出严格等于当前帧单帧共享 BEV 特征。
+    """
+
+    def __init__(self,
+                 channels=128,
+                 bev_lower=-51.2,
+                 bev_upper=51.2,
+                 feat_interval=0.8,
+                 state_stride=2,
+                 use_dw=True,
+                 coarse_stride=2,
+                 use_coarse_fine=False,
+                 aux_coarse_weight=0.0,
+                 aux_Dz=16,
+                 aux_num_classes=18,
+                 use_cost_volume=False,
+                 cost_channels=32,
+                 cost_hidden_channels=32,
+                 cost_max_flow=2.0):
+        state_interval = float(feat_interval) * int(state_stride)
+        super(BEVSharedTemporalGRUFusion, self).__init__(
+            channels=channels,
+            hidden_channels=channels,
+            use_gate=False,
+            bev_x_range=(bev_lower, bev_upper, state_interval),
+            bev_y_range=(bev_lower, bev_upper, state_interval),
+            build_layers=False)
+        self.state_stride = int(state_stride)
+        self.use_coarse_fine = bool(use_coarse_fine)
+        self.coarse_stride = int(coarse_stride)
+        self.aux_coarse_weight = float(aux_coarse_weight)
+        self.use_cost_volume = bool(use_cost_volume)
+        self.last_aux_logits = None
+
+        if self.state_stride > 1:
+            self.down_dw = nn.Conv2d(
+                channels,
+                channels,
+                3,
+                stride=self.state_stride,
+                padding=1,
+                groups=channels,
+                bias=True)
+            self.down_pw = nn.Conv2d(channels, channels, 1, bias=True)
+        else:
+            self.down_dw = None
+            self.down_pw = None
+
+        self.gru_fine = ConvGRUCell(channels, use_dw=use_dw)
+        self.out_conv = nn.Conv2d(channels, channels, 1, bias=True)
+
+        if self.use_coarse_fine:
+            self.coarse_down_dw = nn.Conv2d(
+                channels,
+                channels,
+                3,
+                stride=self.coarse_stride,
+                padding=1,
+                groups=channels,
+                bias=True)
+            self.coarse_down_pw = nn.Conv2d(channels, channels, 1, bias=True)
+            self.gru_coarse = ConvGRUCell(channels, use_dw=use_dw)
+            self.coarse_ctx_proj = nn.Conv2d(
+                channels, channels, 1, bias=True)
+        else:
+            self.coarse_down_dw = None
+            self.coarse_down_pw = None
+            self.gru_coarse = None
+            self.coarse_ctx_proj = None
+
+        if self.aux_coarse_weight > 0:
+            if not self.use_coarse_fine:
+                raise ValueError(
+                    'aux_coarse_weight>0 需要 use_coarse_fine=True')
+            self.aux_Dz = int(aux_Dz)
+            self.aux_num_classes = int(aux_num_classes)
+            self.aux_occ_conv = nn.Conv2d(
+                channels,
+                self.aux_Dz * self.aux_num_classes,
+                kernel_size=1,
+                bias=True)
+        else:
+            self.aux_Dz = int(aux_Dz)
+            self.aux_num_classes = int(aux_num_classes)
+            self.aux_occ_conv = None
+
+        if self.use_cost_volume:
+            self.cost_proj_cur = nn.Conv2d(
+                channels, int(cost_channels), 1, bias=True)
+            self.cost_proj_prev = nn.Conv2d(
+                channels, int(cost_channels), 1, bias=True)
+            self.cost_net = nn.Sequential(
+                nn.Conv2d(
+                    9, int(cost_hidden_channels), 3, padding=1, bias=True),
+                nn.ReLU(inplace=False))
+            self.cost_flow = nn.Conv2d(
+                int(cost_hidden_channels), 2, 1, bias=True)
+            self.cost_occ = nn.Conv2d(
+                int(cost_hidden_channels), 1, 1, bias=True)
+            self.cost_max_flow = float(cost_max_flow)
+        else:
+            self.cost_proj_cur = None
+            self.cost_proj_prev = None
+            self.cost_net = None
+            self.cost_flow = None
+            self.cost_occ = None
+        self.init_weights()
+
+    def init_weights(self):
+        nn.init.zeros_(self.out_conv.weight)
+        nn.init.zeros_(self.out_conv.bias)
+        if self.cost_flow is not None:
+            # 初始残差 flow=0（严格退化为 ego-motion 对齐）
+            nn.init.zeros_(self.cost_flow.weight)
+            nn.init.zeros_(self.cost_flow.bias)
+            # 遮挡 gate 初始偏置 2.0（sigmoid≈0.88，近似保留历史）
+            nn.init.zeros_(self.cost_occ.weight)
+            nn.init.constant_(self.cost_occ.bias, 2.0)
+
+    def downsample_feat(self, feat):
+        """把共享 BEV 下采样到 64x64（state_stride=1 时原样返回）。"""
+        if self.down_dw is None:
+            return feat
+        return self.down_pw(self.down_dw(feat))
+
+    def _coarse_down(self, cur_state):
+        return self.coarse_down_pw(self.coarse_down_dw(cur_state))
+
+    def _interval_for(self, feat):
+        ix = (self.upper_x - self.lower_x) / float(feat.shape[-1])
+        iy = (self.upper_y - self.lower_y) / float(feat.shape[-2])
+        return ix, iy
+
+    @staticmethod
+    def _make_mask(has_prev, x):
+        if has_prev is None:
+            return None
+        B = x.shape[0]
+        return has_prev.to(device=x.device, dtype=x.dtype).reshape(B, 1, 1, 1)
+
+    def init_state(self, cur_state):
+        """构造首帧/无 prev2 时的初始隐状态（细层+可选粗层）。"""
+        if self.use_coarse_fine:
+            return (cur_state, self._coarse_down(cur_state))
+        return cur_state
+
+    def _cost_align(self, cur_feat, prev_feat, warp_mat, mask):
+        """局部 3x3 cost volume 预测残差 flow + 遮挡 gate，返回二次 warp 结果。"""
+        B, C, H, W = cur_feat.shape
+        device = cur_feat.device
+        dtype = cur_feat.dtype
+        proj_cur = self.cost_proj_cur(cur_feat)
+        proj_prev = self.cost_proj_prev(prev_feat)
+        costs = []
+        for dy in (-1, 0, 1):
+            for dx in (-1, 0, 1):
+                if dx == 0 and dy == 0:
+                    shifted = self._bilinear_warp(proj_prev, warp_mat)
+                else:
+                    off = torch.tensor(
+                        [float(dx), float(dy)], dtype=dtype, device=device)
+                    off = off.view(1, 2, 1, 1).expand(B, 2, H, W)
+                    shifted = self._bilinear_warp(
+                        proj_prev, warp_mat, flow=off)
+                costs.append(
+                    torch.mean(proj_cur * shifted, dim=1, keepdim=True))
+        cost_vol = torch.cat(costs, dim=1)          # [B, 9, H, W]
+        feat = self.cost_net(cost_vol)              # [B, Hc, H, W]
+        flow = self.cost_max_flow * torch.tanh(self.cost_flow(feat))
+        occ_gate = torch.sigmoid(self.cost_occ(feat))
+        prev_aligned = self._bilinear_warp(
+            prev_feat, warp_mat, flow=flow)
+        prev_aligned = prev_aligned * occ_gate
+        if mask is not None:
+            prev_aligned = prev_aligned * mask
+        return prev_aligned
+
+    def _fuse_impl(self, cur64, prev_state, warp_mat, has_prev=None):
+        mask = self._make_mask(has_prev, cur64)
+        coarse_new = None
+        if self.use_coarse_fine:
+            if isinstance(prev_state, (tuple, list)):
+                prev_fine, prev_coarse = prev_state
+            else:
+                prev_fine = prev_state
+                prev_coarse = self._coarse_down(prev_state)
+            # ---------------- 粗层 32x32 GRU ----------------
+            cur32 = self._coarse_down(cur64)
+            ci_x, ci_y = self._interval_for(cur32)
+            prev_coarse_a = self._bilinear_warp(
+                prev_coarse,
+                warp_mat,
+                interval_x=ci_x,
+                interval_y=ci_y)
+            if mask is not None:
+                prev_coarse_a = prev_coarse_a * mask
+            coarse_new = self.gru_coarse(cur32, prev_coarse_a, mask)
+            # -------- 粗层隐状态上采样作为细层 top-down 条件 --------
+            ctx = F.interpolate(
+                coarse_new,
+                size=cur64.shape[-2:],
+                mode='bilinear',
+                align_corners=False)
+            cur_fine_in = cur64 + self.coarse_ctx_proj(ctx)
+        else:
+            prev_fine = prev_state
+            cur_fine_in = cur64
+
+        # ---------------- 细层 64x64 对齐与 GRU ----------------
+        if self.use_cost_volume:
+            prev_fine_a = self._cost_align(
+                cur_fine_in, prev_fine, warp_mat, mask)
+        else:
+            prev_fine_a = self._bilinear_warp(prev_fine, warp_mat)
+            if mask is not None:
+                prev_fine_a = prev_fine_a * mask
+        fine_new = self.gru_fine(cur_fine_in, prev_fine_a, mask)
+        delta = self.out_conv(fine_new - cur64)
+        if self.use_coarse_fine:
+            new_state = (fine_new, coarse_new)
+        else:
+            new_state = fine_new
+        return new_state, delta
+
+    def fuse_state(self, cur64, prev_state, warp_mat, has_prev=None):
+        """融合当前帧与上一帧隐状态，返回 (new_state, delta64)。"""
+        return self._fuse_impl(cur64, prev_state, warp_mat, has_prev)
+
+    def forward(self, shared_curr, prev_state, warp_mat, has_prev=None):
+        """融合当前共享 BEV 特征并返回 (shared_out, new_state)。"""
+        cur64 = self.downsample_feat(shared_curr)
+        new_state, delta = self._fuse_impl(
+            cur64, prev_state, warp_mat, has_prev)
+        if delta.shape[-2:] != shared_curr.shape[-2:]:
+            delta_up = F.interpolate(
+                delta,
+                size=shared_curr.shape[-2:],
+                mode='bilinear',
+                align_corners=False)
+        else:
+            delta_up = delta
+        if self.aux_coarse_weight > 0 and self.training:
+            coarse = new_state[1] if self.use_coarse_fine else None
+            if coarse is not None:
+                B, C, H, W = coarse.shape
+                top = H // 4
+                left = W // 4
+                h_c = H // 2
+                w_c = W // 2
+                coarse_center = coarse[
+                    :, :, top:top + h_c, left:left + w_c]
+                logits = self.aux_occ_conv(coarse_center)
+                B2, _, h2, w2 = logits.shape
+                logits = logits.view(
+                    B2, self.aux_Dz, self.aux_num_classes, h2, w2)
+                self.last_aux_logits = logits.permute(
+                    0, 4, 3, 1, 2).contiguous()
+            else:
+                self.last_aux_logits = None
+        else:
+            self.last_aux_logits = None
+        return shared_curr + delta_up, new_state
