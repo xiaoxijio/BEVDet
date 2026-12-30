@@ -137,8 +137,23 @@ class PerEpochValidateHook(Hook):
             if distributed:
                 dist.barrier()
 
+    def _get_cfg(self, runner):
+        """获取训练配置：优先 runner.cfg（train.py 注入），否则读取 work_dir
+        下保存的配置文件（tools/train.py 会自动把 config dump 到 work_dir）。"""
+        cfg = getattr(runner, 'cfg', None)
+        if cfg is not None:
+            return cfg
+        from mmcv import Config
+        cand = sorted(
+            f for f in os.listdir(runner.work_dir) if f.endswith('.py'))
+        if not cand:
+            raise RuntimeError(
+                'PerEpochValidateHook: runner.cfg 不存在且 %s 下没有配置文件'
+                % runner.work_dir)
+        return Config.fromfile(osp.join(runner.work_dir, cand[0]))
+
     def _evaluate(self, runner):
-        cfg = runner.cfg
+        cfg = self._get_cfg(runner)
         epoch = runner.epoch + 1
         ckpt_path, stem = self._resolve_checkpoint(runner)
         if not osp.exists(ckpt_path):
@@ -172,8 +187,15 @@ class PerEpochValidateHook(Hook):
             ckpt = torch.load(ckpt_path, map_location='cpu')
             state_dict = ckpt.get('state_dict', ckpt) \
                 if isinstance(ckpt, dict) else ckpt
-            missing, unexpected = inner.load_state_dict(
-                state_dict, strict=False)
+            try:
+                missing, unexpected = inner.load_state_dict(
+                    state_dict, strict=False)
+            except Exception as load_err:
+                # 权重与当前结构不匹配等情况：跳过验证而不是中断训练
+                runner.logger.error(
+                    'PerEpochValidateHook: failed to load %s (%s); '
+                    'skip validation', ckpt_path, load_err)
+                return
             if missing or unexpected:
                 runner.logger.warning(
                     'PerEpochValidateHook: load %s missing=%d unexpected=%d',
@@ -191,6 +213,8 @@ class PerEpochValidateHook(Hook):
             runner.logger.info(
                 'PerEpochValidateHook: epoch %d validating %s -> %s',
                 epoch, ckpt_path, out_dir)
+            # 释放训练阶段缓存的显存块，避免同进程评估时 OOM
+            torch.cuda.empty_cache()
             validate = _load_validate_module()
             summary = validate.evaluate_dataset(
                 eval_model, dataset, out_dir, stem,
@@ -209,6 +233,8 @@ class PerEpochValidateHook(Hook):
             if was_training:
                 inner.train()
             del eval_model
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
             random.setstate(py_rng)
             np.random.set_state(np_rng)
             torch.set_rng_state(torch_rng)

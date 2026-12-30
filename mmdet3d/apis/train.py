@@ -138,6 +138,8 @@ def train_segmentor(model,
 
     # an ugly walkaround to make the .log and .log.json filenames the same
     runner.timestamp = timestamp
+    # 供自定义 hook（如 PerEpochValidateHook）在训练过程中读取配置
+    runner.cfg = cfg
 
     # register eval hooks
     if validate:
@@ -258,6 +260,8 @@ def train_detector(model,
 
     # an ugly workaround to make .log and .log.json filenames the same
     runner.timestamp = timestamp
+    # 供自定义 hook（如 PerEpochValidateHook）在训练过程中读取配置
+    runner.cfg = cfg
 
     # fp16 setting
     fp16_cfg = cfg.get('fp16', None)
