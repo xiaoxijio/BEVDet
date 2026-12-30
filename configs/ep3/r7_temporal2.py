@@ -79,16 +79,6 @@ train_pipeline = [
         occ_rot_scale=True,
         occ_crop_size=128,
         occ_voxel_size=0.4),
-    dict(
-        type='LoadPointsFromFile',
-        coord_type='LIDAR',
-        load_dim=5,
-        use_dim=5,
-        file_client_args=file_client_args),
-    dict(
-        type='PointToMultiViewDepth',
-        downsample=1,
-        grid_config=grid_config),
     dict(type='ObjectRangeFilter', point_cloud_range=point_cloud_range),
     dict(type='ObjectNameFilter', classes=class_names),
     dict(type='DefaultFormatBundle3D', class_names=class_names),
@@ -97,7 +87,7 @@ train_pipeline = [
         keys=[
             'img_inputs', 'prev_img_inputs', 'prev2_img_inputs',
             'gt_bboxes_3d', 'gt_labels_3d', 'voxel_semantics',
-            'mask_lidar', 'mask_camera', 'gt_depth'
+            'mask_lidar', 'mask_camera'
         ],
         optional_keys=['prev_img_inputs', 'prev2_img_inputs'])
 ]
@@ -153,6 +143,8 @@ data = dict(
         pipeline=test_pipeline,
         with_prev=True,
         with_prev2=False))
+
+model = dict(img_backbone=dict(pretrained=None))
 
 load_from = 'ckpts/ep3_r7_init.pth'
 find_unused_parameters = False

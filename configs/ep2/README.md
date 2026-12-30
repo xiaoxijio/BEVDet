@@ -1,121 +1,104 @@
-# ep2：共享 BEV 特征级时序融合（BEVDet + FlashOCC）
+# ep2：基于 ep1/r8 的共享 BEV 递归时序融合实验
 
-## 1. 方案
+## 0. 基线与总体思路
 
-在 `ep1/r1` 的单帧检测 + 占用联合模型基础上，加入一份共享的 BEV 时序融合：
+ep1 单帧 EfficientNetB0HZ 基线在 ~28 mAP 已经饱和：后续在 ep1 上做 depth（r7）、
+class_weight（r9）等 warm-start 微调都使验证 mAP 下降（r7 0.2723、r9 0.2732，
+均低于 r1 0.2805），且训练 loss 继续下降，表现为过拟合。
 
-- **融合位置**：`bev_encoder` 之前的 64 通道 raw BEV（128x128）。上一帧保存
-  的是“单帧 raw BEV”，不是递归融合后的输出，避免误差跨帧累积，也方便部署
-  时缓存（64x128x128，约 4MB fp32 / 1MB int8）。
-- **训练时怎么得到上一帧 BEV**：数据集提供相邻关键帧图像及外参，模型内对
-  上一帧图像做 `torch.no_grad()` 前向得到上一帧 raw BEV；与部署时“缓存上一
-  帧单帧 BEV”的语义一致，不做跨帧反向传播。
-- **ego-motion 对齐**：用当前帧/上一帧 `ego2global` 计算
-  `T = inv(E_prev) @ E_curr`，并结合当前帧 BEV 增广矩阵 `bda` 得到
-  `M = G @ T @ G^-1`，把上一帧 BEV 对齐到当前帧增强坐标系。
-- **标准算子 warp**：在 BEV 网格索引坐标系下计算对应坐标，`Floor + Clamp +
-  Gather` 取四角，再按双线性权重乘加；越界零填充。不使用 `grid_sample` /
-  deformable attention，后续可导出为 Gather/Mul/Add 标准算子。
-- **零初始化门控残差融合**：
-  `fused = curr + mask * gate * out_conv(relu(fuse_conv([curr, warp(prev)])))`
-  其中 `out_conv` 权重/偏置为 0，初始时 fused 严格等于当前帧 raw BEV，
-  加载 r1 权重后初始 forward 与 r1 完全等价。首帧没有上一帧时 `has_prev=0`，
-  残差乘 0，严格退化为单帧。
-- **共享给两个任务**：融合后的 raw BEV 过原有共享 `bev_encoder` 得到 128 通道
-  共享 BEV 特征，再同时送入检测头 `pts_bbox_head` 和占用头 `occ_head`。
+由于最终方案一定要带时序融合，ep2 直接以**带时序融合的模型为基线**展开实验
+（不再在单帧 ep1 上找最优），基础数据和增广沿用 ep1/r8：
 
-补充：检测头 `CenterHead` 本身已经包含速度 `vel` 回归分支（参与 NDS 的
-mAVE）；ep2 第一版不额外加速度预测任务，先单独验证 ego-motion 时序融合
-的收益。后续若要利用运动物体速度做 motion compensation，可再增加辅助速度
-预测或可学习对齐。
+- backbone/neck/view transformer/BEV encoder/det+occ 头：与 ep1/r1 相同
+  （EfficientNetB0HZ + CustomFPN + LSSViewTransformerOnnx + CustomResNetONNX）；
+- 数据增广：ep1/r8 的 BEV 旋转 ±22.5°、缩放 0.95~1.05、翻转 + occ 体素 GT
+  逆映射最近邻重采样（`LoadOccGTFromFile(crop_size=None)` +
+  `BEVAug(occ_rot_scale=True, occ_crop_size=128, occ_voxel_size=0.4)`）；
+- **无 depth 监督、无 heatmap class_weight、无 PMD/GridMask**（基线保持干净）。
 
-## 2. 数据与增广
+## 1. 时序融合设计（只用上一帧融合后的 BEV 状态）
 
-- 数据集：`NuScenesDatasetOccpancy(with_prev=True)`。`get_data_info` 根据
-  `scene_token` 取 index-1 的上一关键帧 info（相机图像、sensor2ego、
-  ego2global）。scene 首帧 `has_prev=0`。
-- 当前帧/上一帧图像使用相同的 resize/crop/flip/rotate 参数；BEV 增广矩阵
-  `bda` 共用同一份。`ep2/r1.py`、`r2_depth.py` 默认沿用 ep1 的只翻转、
-  rot=0、scale=1；`r3_rot_scale.py`、`r4_depth_rot_scale.py` 开启 BEV 旋转
-  ±22.5°/缩放 0.95~1.05，并复用 ep1/r8 的 occupancy 体素旋转/缩放逆映射
-  重采样（`LoadOccGTFromFile(crop_size=None)` + `BEVAug(occ_rot_scale=True,
-  occ_crop_size=128)`，完整 200×200 GT 变换后中心裁剪 128）。时序 warp 的
-  `M = G @ T @ G^-1` 显式包含 bda 旋转/缩放/翻转，当前/上一帧对齐一致。
-- **CBGS**：`configs/ep2/r1.py` 默认保留 `CBGSDataset`，以便和 r1 做控制变量
-  对比，也避免去掉类别均衡后稀有类（trailer/construction_vehicle 等）进一步
-  掉点。每个样本按原始 dataset index 独立取自己的上一帧，不依赖 batch 顺序，
-  因此 CBGS 的重采样不会破坏时序配对。若要做“去 CBGS”消融，把
-  `data.train.dataset` 直接换成 `NuScenesDatasetOccpancy`（保留
-  `with_prev=True`）即可，无需改代码。注意 CBGS 会把每 epoch 样本数扩到约
-  12.3 万（约 4.4 倍）。
+参考 BEVDet4D / BEVFormer 的时序对齐 + 融合思想，但为了后续 ONNX/NPU 编译，
+全部使用标准算子，且**只维护一个上一帧融合 BEV 状态**（不使用多帧拼接或长期 memory）：
 
-## 3. 新增/修改文件与配置
-
-- `mmdet3d/models/necks/temporal_fusion.py`：`BEVTemporalFusion`，ego-motion
-  warp 矩阵、标准 Gather 双线性 warp、零初始化门控融合。
-- `mmdet3d/models/detectors/bevdet_det_occ_temporal.py`：
-  `BEVDetDetOccTemporal`，当前/上一帧前向、warp 与共享融合。
-- `mmdet3d/datasets/pipelines/temporal_loading.py`：
-  `PrepareTemporalImageInputs`，加载当前帧与上一帧图像/外参。
-- `mmdet3d/datasets/nuscenes_dataset_occ.py`：新增 `with_prev` 选项（默认
-  `False`，不影响 ep1/ep2 单帧配置）。
-- 训练配置（均继承 `ep2/r1.py`，warm-start
-  `work_dirs/ep1_r1/epoch_20_ema.pth`，默认 5 epochs、lr=2e-4、第 5 epoch
-  降 lr，CBGS 保留）：
-
-| 配置 | 时序融合 | 深度监督 | BEV 旋转/缩放增广（含 occ） | 说明 |
-| --- | --- | --- | --- | --- |
-| `r1.py` | 有 | 无 | 无（仅翻转） | 基础时序融合配置 |
-| `r2_depth.py` | 有 | 有（`depth_loss_weight=0.05`） | 无（仅翻转） | 在 `r1` 上增加 `LoadPointsFromFile` + `PointToMultiViewDepth` 生成 `gt_depth`，当前帧 depth softmax 增加 LiDAR 深度 BCE；上一帧不计算深度 loss |
-| `r3_rot_scale.py` | 有 | 无 | 有（rot ±22.5°、scale 0.95~1.05） | `LoadOccGTFromFile(crop_size=None)` 加载完整 200×200 GT，`BEVAug(occ_rot_scale=True, occ_crop_size=128)` 变换后裁剪 128；时序 warp 使用同一 bda |
-| `r4_depth_rot_scale.py` | 有 | 有（`depth_loss_weight=0.05`） | 有（rot ±22.5°、scale 0.95~1.05） | `r2_depth` + `r3_rot_scale` 组合 |
-
-## 4. 训练与验证
-
-训练（4 卡，bevdet 环境）：
-
-```bash
-# r1：基础时序融合
-bash tools/dist_train.sh configs/ep2/r1.py 4 --work-dir work_dirs/ep2_r1
-# r2_depth：时序融合 + LiDAR 深度监督
-bash tools/dist_train.sh configs/ep2/r2_depth.py 4 \
-    --work-dir work_dirs/ep2_r2_depth
-# r3_rot_scale：时序融合 + BEV 旋转/缩放增广
-bash tools/dist_train.sh configs/ep2/r3_rot_scale.py 4 \
-    --work-dir work_dirs/ep2_r3_rot_scale
-# r4_depth_rot_scale：时序融合 + 深度监督 + BEV 旋转/缩放增广
-bash tools/dist_train.sh configs/ep2/r4_depth_rot_scale.py 4 \
-    --work-dir work_dirs/ep2_r4_depth_rot_scale
+```text
+curr_raw (64ch,128x128) -> 共享 bev_encoder -> shared_curr (128ch,128x128)
+cur64 = downsample(shared_curr)                 # 128ch, 64x64
+prev64 = 上一帧融合后的 BEV 状态 [B,128,64,64]   # 唯一递归状态
+aligned64 = Gather 双线性 warp(prev64, ego-motion + bda)
+delta64 = gate_fusion(cur64, aligned64)         # 零初始化残差
+fused64 = cur64 + mask * delta64                # 缓存给下一帧
+shared_out = shared_curr + upsample(delta64)    # 送回 128x128 检测/占用头
 ```
 
-验证（检测 mAP/NDS + occ mIoU，把配置/权重/输出目录对应替换即可）：
+- warp 矩阵是当前帧与上一帧 ego-motion 及当前 bda 合成的 `M = G @ T @ G^-1`；
+  双线性采样通过 Floor/Clamp/Gather + 四角权重乘加实现，不依赖 `grid_sample`
+  或 deformable attention；
+- `out_conv` 零初始化，融合初始输出严格等价于单帧 ep1/r8；首帧 `has_prev=0`
+  时残差乘 0，退化为单帧；
+- 训练采用 **3 帧截断展开**（t, t-1, t-2）：t-2/t-1 图像只做 no_grad 前向，
+  先算上一帧融合状态 `fused_{t-1}`（detach），再融合当前帧；t-2 仅用于构造
+  上一帧递归状态，**推理/部署只需要当前帧 + 缓存的 `fused64`**，不重跑上一帧；
+- 融合位置在共享 `bev_encoder` 之后，检测与占用两个任务共享同一份时序 BEV。
+
+## 2. 配置列表
+
+| 配置 | 改动 | 目的 |
+| --- | --- | --- |
+| `r1.py` | ep1/r8 + 共享 BEV 递归时序融合（64×64 状态，门控残差） | **时序基线** |
+| `r2_fusion_dw.py` | 融合隐藏层加零初始化 depthwise 3×3 残差（`use_hidden_dw=True`） | 增强融合空间上下文，几乎不加延迟 |
+| `r3_flow.py` | 增加可学习 BEV flow 运动补偿（`use_flow=True`） | 补偿运动物体残留错位（类似 BEVFormer 可变形采样思路） |
+| `r4_aug.py` | 训练增加 PMD 光度扰动 + GridMask（`use_grid_mask=True`） | 增强数据多样性、抑制过拟合 |
+| `r5_iou_rare.py` | 旋转 3D GIoU loss + 放宽验证后处理（score 0.05 / topK 1000），**无 class_weight** | 改进稀有类/定位的新方法 |
+| `r6_depth_aux.py` | 多 sweep 稠密深度 GT + `depth_grad_detach=True`（depth loss 只更新 depth_net，不回传共享 backbone/FPN），depth weight 0.05 | 改进版深度监督（针对 ep1/r7 失败原因） |
+| `r7_fuse128.py` | 融合状态从 64×64 提升到 128×128（`state_stride=1, use_hidden_dw=True`） | 高分辨率时序融合，验证小目标/精度上限（计算/缓存约 4×） |
+
+共同训练设置：
+
+- 初始化：`load_from = work_dirs/ep1/ep1_r8/epoch_10_ema.pth`（ep1/r8 最终 EMA）；
+  新增 `shared_temporal_fusion.*` 参数加载时缺失，其中 out_conv/flow_conv/hidden_dw
+  零初始化，初始 forward 与 ep1/r8 完全等价；
+- `optimizer=AdamW lr=1e-4`，`runner.max_epochs=10`，`lr_config.step=[8]`；
+- `custom_hooks` 仅 `MEGVIIEMAHook(init_updates=3862, max_keep_ckpts=2)`；
+- `workers_per_gpu=8`，`PrepareTemporalImageInputs(num_threads=6, with_prev2=True)`；
+- 所有配置均无 depth（除 r6 改进版外）、无 class_weight、无 r7/r9 修改。
+
+## 3. 训练命令
+
+```bash
+cd /root/BEVDet
+# 基线
+bash tools/dist_train.sh configs/ep2/r1.py 4 --work-dir work_dirs/ep2_r1
+# 融合增强
+bash tools/dist_train.sh configs/ep2/r2_fusion_dw.py 4 --work-dir work_dirs/ep2_r2_fusion_dw
+# flow 运动补偿
+bash tools/dist_train.sh configs/ep2/r3_flow.py 4 --work-dir work_dirs/ep2_r3_flow
+# 增强数据增广
+bash tools/dist_train.sh configs/ep2/r4_aug.py 4 --work-dir work_dirs/ep2_r4_aug
+# GIoU + 放宽后处理
+bash tools/dist_train.sh configs/ep2/r5_iou_rare.py 4 --work-dir work_dirs/ep2_r5_iou_rare
+# 改进版深度监督
+bash tools/dist_train.sh configs/ep2/r6_depth_aux.py 4 --work-dir work_dirs/ep2_r6_depth_aux
+# 128x128 高分辨率融合
+bash tools/dist_train.sh configs/ep2/r7_fuse128.py 4 --work-dir work_dirs/ep2_r7_fuse128
+```
+
+## 4. 验证命令
 
 ```bash
 python ep1_tools/validate_ckpt.py configs/ep2/r1.py \
-    work_dirs/ep2_r1/epoch_5_ema.pth val/ep2_r1/
+    work_dirs/ep2_r1/epoch_10_ema.pth val/ep2_r1/
+# 其余配置同 r1，替换 config / ckpt / 输出目录即可
 ```
 
-说明：
-- `r2_depth / r4_depth_rot_scale` 的深度 loss 权重使用 `0.05`（与官方
-  FlashOcc 配置一致；r7 最初用 1.0 时 depth loss 数值约 2.0，占联合总 loss
-  约 70%，导致验证 mAP 明显下降）。
-- `load_from` 加载 r1 EMA 权重时，日志会提示缺少 `temporal_fusion.*` 6 个
-  新参数，这是预期的；它们保持初始值（其中 `out_conv` 为零，初始等价于 r1）。
-- 已做的 smoke test：
-  - 融合模块 identity warp 误差 0，零初始化/`mask=0` 时输出严格等于当前帧；
-  - 真实 val 样本上，ep2 初始 BEV 特征与 r1 最大误差 0.0；修正
-    `out_conv` 非零后，`has_prev=1` 时输出改变、`has_prev=0` 时与 r1 一致；
-  - `ep1_tools/validate_ckpt.py configs/ep2/r1.py ... --max-frames 2`
-    端到端推理与 occ 评估通过；
-  - `r2_depth / r3_rot_scale / r4_depth_rot_scale` 配置解析、CBGS 数据集和
-    样本 pipeline 均验证通过：`gt_depth` 形状 `[6,256,704]`、occ 体素输出
-    `(128,128,16)`、`r3/r4` 样本 bda 带随机旋转/缩放；
-  - `r4_depth_rot_scale` 单样本 CPU `forward_train` 正常输出有限 loss：
-    `task0.*` 检测损失 + `loss_occ` + `loss_depth`（`depth_loss` 已生效）。
-- 训练算力约为单帧的 1.5 倍左右（上一帧走 no_grad 前向），加上 CBGS 每轮
-  样本数较多；如果只想先快速看趋势，可临时减少 `max_epochs` 或做去 CBGS
-  消融。
-- 当前导出脚本 `ep1_tools/export_onnx.py` 仍是单帧接口；时序模型部署时接口
-  应改为：当前帧图像/几何输入 + 缓存的上一帧 raw BEV (B,64,128,128) +
-  预计算 warp 矩阵/ego-motion + `has_prev` mask，输出当前帧融合后结果并更新
-  缓存。warp 与融合均为标准算子，后续可接入导出/编译流程。
+## 5. 已做检查
+
+- 7 个配置均通过 `Config.fromfile` + `build_model`，train pipeline 无 `gt_depth`
+  （r6 除外）；`shared_temporal_fusion` 参数加载时仅缺失新模块 key（missing=10/12/14/8，
+  unexpected=0，out_conv 等零初始化）；
+- r1/r6 单样本 GPU `forward_train` + backward 正常、loss 有限；
+- r6 的 `depth_grad_detach=True` 使 depth loss 只更新 depth_net（代码实现于
+  `LSSViewTransformerOnnx.forward/get_depth_loss`），不回传到共享 backbone/FPN。
+- **待做**：部署导出需要新增时序 wrapper（输入当前帧 + 缓存 fused64 + 预计算
+  ego/bda warp 矩阵 + has_prev；输出检测/占用结果 + 新 fused64），目前
+  `ep1_tools/export_onnx.py` 仍是单帧接口。

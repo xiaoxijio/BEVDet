@@ -61,16 +61,24 @@ class _DepthResidualBlock(nn.Module):
 @NECKS.register_module()
 class LSSViewTransformerOnnx(LSSViewTransformer):
 
-    def __init__(self, depth_pre_residual=False, **kwargs):
+    def __init__(self, depth_pre_residual=False, depth_grad_detach=False,
+                 **kwargs):
         """
         参数：
             depth_pre_residual (bool): 是否在 1x1 depth_net 之前加一个
                 3x3 Conv(in_channels->in_channels) 残差块（r4 使用）。
                 默认 False，与 r1 完全一致。
+            depth_grad_detach (bool): 深度监督是否使用 detach 后的共享特征
+                单独计算 depth logits。开启后 depth loss 的梯度只更新
+                ``depth_net``，不回传到 backbone/FPN/view transformer 的
+                共享特征，避免深度监督扰动检测/占用主任务（ep2 改进方法）。
+                默认 False，不影响原单帧/时序路径。
             **kwargs: 透传给父类 LSSViewTransformer 的参数。
         """
         super(LSSViewTransformerOnnx, self).__init__(**kwargs)
         self.depth_pre_residual = depth_pre_residual
+        self.depth_grad_detach = depth_grad_detach
+        self._depth_aux_logits = None
         if depth_pre_residual:
             self.depth_pre = _DepthResidualBlock(self.in_channels)
         else:
@@ -94,6 +102,16 @@ class LSSViewTransformerOnnx(LSSViewTransformer):
         if self.depth_pre is not None:
             # 先过 3x3 残差块（初始恒等），再过原来的 1x1 depth_net
             x = self.depth_pre(x)
+        # 可选的 detached 深度监督：用 detach(x) 再过一遍 depth_net，
+        # 只让 depth loss 更新 depth_net，不反传到共享 backbone/FPN 特征
+        #（避免深度监督像 ep1/r7 那样扰动并过拟合主任务特征）。
+        # 只在训练且开启梯度时计算/保存，prev 帧 no_grad 前向不会覆盖它。
+        if (self.depth_grad_detach and self.training
+                and torch.is_grad_enabled()):
+            aux_out = self.depth_net(x.detach())
+            self._depth_aux_logits = aux_out[:, :self.D, ...]
+        else:
+            self._depth_aux_logits = None
         if self.with_cp:
             x = checkpoint(self.depth_net, x)
         else:
@@ -156,6 +174,11 @@ class LSSViewTransformerOnnx(LSSViewTransformer):
         返回：
             Tensor: 标量 loss（权重由检测器的 depth_loss_weight 控制）。
         """
+        if getattr(self, 'depth_grad_detach', False):
+            aux_logits = getattr(self, '_depth_aux_logits', None)
+            if aux_logits is not None:
+                depth_logits = aux_logits
+        self._depth_aux_logits = None
         depth_labels = self.get_downsampled_gt_depth(depth_labels)
         depth_logits = depth_logits.permute(0, 2, 3,
                                             1).contiguous().view(-1, self.D)

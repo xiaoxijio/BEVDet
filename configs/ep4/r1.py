@@ -3,7 +3,7 @@
 
 相对 ep3/r1 只把 MobileNetV4Medium backbone + FPN [160,960] 换回
 EfficientNetB0HZ + FPN [112,1280]；其余与 ep3/r1 完全一致（强增广、PMD、
-GridMask、class_weight、depth_loss_weight=0.05、64x64 共享 BEV 递归时序融合）。
+GridMask、class_weight、64x64 共享 BEV 递归时序融合；无 depth 监督）。
 新增的 shared_temporal_fusion 参数在加载 r1 权重后保持零初始化 out_conv，
 初始 forward 等价于单帧。
 

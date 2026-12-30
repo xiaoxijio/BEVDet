@@ -13,10 +13,11 @@
 
 相对 ep1/r1 改动：
   * MobileNetV4-Conv-Medium（ImageNet 权重）+ FPN [160,960]->256；
-  * 标准 CenterHead（从 r1 复制权重 warm-start）+ class_weight 稀有类加权；
+  * 标准 CenterHead（从 r1 复制权重 warm-start）；不使用 class_weight；
   * BEV 旋转 ±22.5°/缩放 0.95~1.05/翻转/随机平移 + occ 体素逆映射重采样；
   * 图像 PMD 光度扰动 + GridMask（use_grid_mask=True，仅训练生效）；
-  * depth_loss_weight=0.05；CBGS 保留；20 epoch、lr=2e-4、step=[16]。
+  * 无 LiDAR depth 监督（ep1/r7 在当前结构上 depth 监督负收益，已移除）；
+    CBGS 保留；20 epoch、lr=2e-4、step=[16]。
 
 训练命令：
     bash tools/dist_train.sh configs/ep3/r0_static.py 4 --work-dir work_dirs/ep3_r0_static
@@ -78,16 +79,6 @@ train_pipeline = [
         occ_rot_scale=True,
         occ_crop_size=128,
         occ_voxel_size=0.4),
-    dict(
-        type='LoadPointsFromFile',
-        coord_type='LIDAR',
-        load_dim=5,
-        use_dim=5,
-        file_client_args=file_client_args),
-    dict(
-        type='PointToMultiViewDepth',
-        downsample=1,
-        grid_config=grid_config),
     dict(type='ObjectRangeFilter', point_cloud_range=point_cloud_range),
     dict(type='ObjectNameFilter', classes=class_names),
     dict(type='DefaultFormatBundle3D', class_names=class_names),
@@ -95,7 +86,7 @@ train_pipeline = [
         type='Collect3D',
         keys=[
             'img_inputs', 'gt_bboxes_3d', 'gt_labels_3d',
-            'voxel_semantics', 'mask_lidar', 'mask_camera', 'gt_depth'
+            'voxel_semantics', 'mask_lidar', 'mask_camera'
         ])
 ]
 
@@ -131,7 +122,8 @@ model = dict(
     use_grid_mask=True,
     img_backbone=dict(
         type='MobileNetV4Medium',
-        pretrained='ckpts/mobilenetv4_conv_medium.e500_r256_in1k.pth',
+        # 完整权重由 load_from 的 ckpt 提供，不再依赖外部 timm 预训练文件
+        pretrained=None,
         out_stages=(2, 4)),
     img_neck=dict(
         type='CustomFPN',
@@ -140,10 +132,7 @@ model = dict(
         num_outs=1,
         start_level=0,
         out_ids=[0],
-        upsample_cfg=dict(mode='bilinear', align_corners=False)),
-    pts_bbox_head=dict(
-        class_weight=[0.8, 1.0, 2.0, 0.8, 1.8, 0.8, 1.2, 1.5, 1.0, 0.8]),
-    depth_loss_weight=0.05)
+        upsample_cfg=dict(mode='bilinear', align_corners=False)))
 
 data = dict(
     train=dict(

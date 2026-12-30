@@ -21,11 +21,12 @@
      - occupancy 体素 GT 使用 r8 的逆映射最近邻重采样（完整 200×200 GT 变换
        后中心裁剪 128×128），检测/占用共享同一 bda；
      - 图像侧增加 photo_metric_distortion（pmd）亮度/对比度/饱和度/色相扰动；
-  4. **深度监督**：`depth_loss_weight=0.05`（与官方 FlashOcc 一致）；
-  5. **稀有类增强**：检测 head heatmap loss 加入类别权重
-     `pts_bbox_head.class_weight`（按稀有类加权，均值归一化到 1）；
-     保留 CBGS 类别均衡采样；初始默认使用标准 CenterHead，从 ep1/r1 复制
-     共享模块（view transformer / BEV encoder / det head / occ head）。
+  4. **类别均衡**：保留 CBGS 类别均衡采样；不加载 r9 的 heatmap class_weight
+     修改（ep1/r9 已证明该 warm-start 做法负收益）。初始使用标准 CenterHead，
+     从 ep1/r1 复制共享模块（view transformer / BEV encoder / det head / occ head）。
+  5. **不做 LiDAR 深度监督**：ep1/r7 验证了在当前 1x1 depth_net + 共享特征
+     结构上 depth 监督为负收益，因此基线已移除 depth loss、LiDAR 点投影
+     pipeline 和 `gt_depth`。
 
 初始化：`ckpts/ep3_init.pth` 由 tools/build_ep3_init_ckpt.py 生成：
   - img_backbone 使用 MobileNetV4 ImageNet 预训练权重；
@@ -105,17 +106,6 @@ train_pipeline = [
         occ_rot_scale=True,
         occ_crop_size=128,
         occ_voxel_size=0.4),
-    # 深度监督 GT：当前帧 LiDAR 点投影到 6 路相机
-    dict(
-        type='LoadPointsFromFile',
-        coord_type='LIDAR',
-        load_dim=5,
-        use_dim=5,
-        file_client_args=file_client_args),
-    dict(
-        type='PointToMultiViewDepth',
-        downsample=1,
-        grid_config=grid_config),
     dict(type='ObjectRangeFilter', point_cloud_range=point_cloud_range),
     dict(type='ObjectNameFilter', classes=class_names),
     dict(type='DefaultFormatBundle3D', class_names=class_names),
@@ -124,7 +114,7 @@ train_pipeline = [
         keys=[
             'img_inputs', 'prev_img_inputs', 'prev2_img_inputs',
             'gt_bboxes_3d', 'gt_labels_3d', 'voxel_semantics',
-            'mask_lidar', 'mask_camera', 'gt_depth'
+            'mask_lidar', 'mask_camera'
         ],
         optional_keys=['prev_img_inputs', 'prev2_img_inputs'])
 ]
@@ -168,7 +158,8 @@ model = dict(
     type='BEVDetDetOccTemporal',
     img_backbone=dict(
         type='MobileNetV4Medium',
-        pretrained='ckpts/mobilenetv4_conv_medium.e500_r256_in1k.pth',
+        # 完整权重由 load_from 的 ckpt 提供，不再依赖外部 timm 预训练文件
+        pretrained=None,
         out_stages=(2, 4)),
     img_neck=dict(
         type='CustomFPN',
@@ -187,11 +178,7 @@ model = dict(
         bev_lower=-51.2,
         bev_upper=51.2,
         feat_interval=0.8,
-        state_stride=2),
-    # 稀有类 heatmap 权重（按类频率/难度加权，均值在 loss 内归一化到 1）
-    pts_bbox_head=dict(
-        class_weight=[0.8, 1.0, 2.0, 0.8, 1.8, 0.8, 1.2, 1.5, 1.0, 0.8]),
-    depth_loss_weight=0.05)
+        state_stride=2))
 
 data = dict(
     # 时序 pipeline 每样本需读取 current/prev/prev2 共 18 张图；6 路线程并行 +

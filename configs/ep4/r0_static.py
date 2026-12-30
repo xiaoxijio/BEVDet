@@ -6,7 +6,7 @@
   * 强增广：BEV rot ±22.5° / scale 0.95~1.05 / flip / translate + occ 体素重采样
   * 图像 PMD 光度扰动 + GridMask
   * 稀有类 heatmap class_weight
-  * depth_loss_weight=0.05
+  * 无 depth 监督（ep3/r0_static 已移除 depth pipeline 与 depth_loss）
   * 标准 CenterHead，无时序融合，CBGS，20 epoch / lr=2e-4 / step=[16]
 
 初始化：直接加载 ep1/r1 的权重（`work_dirs/ep1_r1/epoch_20_ema.pth`，EfficientNetB0 + r1 下游模块），

@@ -20,7 +20,7 @@ from mmdet3d.models import build_model  # noqa: E402
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument('config', help='新配置，如 configs/ep3/r6_depth_sweep.py')
+    parser.add_argument('config', help='新配置，如 configs/ep3/r7_temporal2.py')
     parser.add_argument(
         '--base-ckpt',
         default='work_dirs/ep3_r1/epoch_20_ema.pth',

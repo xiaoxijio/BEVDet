@@ -1,49 +1,38 @@
 # Copyright (c) Phigent Robotics. All rights reserved.
-"""ep3/r1：在 ep1/r1 单帧检测+占用联合模型上加入共享 BEV 特征级时序融合。
+"""ep2/r1：在 ep1/r8 基础上加入共享 BEV 递归时序融合（只用上一帧融合 BEV）。
 
-核心设计（详见 mmdet3d/models/necks/temporal_fusion.py）：
-  * 缓存/使用的上一帧特征为 view transformer 输出、bev_encoder 之前的
-    64 通道 raw BEV（128x128）；训练时上一帧图像在 model 内 no_grad 前向
-    得到上一帧 raw BEV（与部署端缓存上一帧单帧 BEV 的语义一致，不跨帧反传）。
-  * 用当前帧/上一帧 ego2global 计算 ego-motion，并结合当前帧 BEV 增广矩阵
-    bda，把上一帧 raw BEV 对齐到当前帧增强坐标系。
-  * 双线性 warp 使用标准算子（Gather + 四角权重乘加），不依赖 grid_sample /
-    deformable attention，方便后续 ONNX/NPU 导出。
-  * 融合：Concat(curr, warp(prev)) -> 1x1 Conv -> ReLU -> 1x1 Conv -> sigmoid
-    门控 -> 零初始化残差加到 curr raw BEV；初始 out_conv=0，因此加载 r1 权重
-    后初始 forward 与单帧 r1 完全等价。
-  * 融合后的 raw BEV 过原有共享 bev_encoder，得到 128 通道共享 BEV 特征，
-    再同时送入检测头与占用头（一份时序特征两个任务共享）。
-  * 首帧没有上一帧时 has_prev=0，残差乘 0，退化为单帧 r1。
+设计（参考 BEVDet4D / BEVFormer 的思路，但全部使用编译友好的标准算子）：
+  1. 基础沿用 ep1/r8：EfficientNetB0HZ + FPN [112,1280]，BEV 旋转 ±22.5° /
+     缩放 0.95~1.05 / 翻转增广，occupancy 体素 GT 同步逆映射重采样；
+     无 depth 监督、无 class_weight、无 PMD/GridMask（保持干净对比）。
+  2. 时序融合放在共享 bev_encoder 之后（BEVSharedTemporalFusion）：
+       shared_curr [B,128,128,128] -> 卷积下采样 cur64 [B,128,64,64]
+       上一帧融合状态 prev_fused64 [B,128,64,64]（唯一递归状态）
+       aligned64 = Gather 双线性 warp(prev_fused64, ego-motion + bda)
+       delta64 = gate_fusion(cur64, aligned64)（零初始化输出卷积）
+       fused64 = cur64 + mask * delta64      # 缓存给下一帧（只缓存这一份）
+       shared_out = shared_curr + upsample(delta64)
+     * 融合输入只包含“上一帧融合后的 BEV 状态”，不做多帧拼接/长期 memory；
+     * 双线性 warp 用 Floor/Clamp/Gather + 四角权重乘加，不使用 grid_sample；
+     * 首帧 has_prev=0 时残差为 0，初始严格等价单帧。
+  3. 训练用 3 帧截断展开（t, t-1, t-2）：t-2 和 t-1 帧只做 no_grad 前向，
+     先用 prev+prev2 构造上一帧融合状态 fused_{t-1}（detach），再融合当前帧；
+     t-2 只是为了构造上一帧递归状态，推理/部署不需要它，只缓存 fused64。
+  4. 初始化：从 ep1/r8 最终 EMA 权重 warm-start
+     （work_dirs/ep1/ep1_r8/epoch_10_ema.pth）；新增的
+     shared_temporal_fusion 参数缺失，但 out_conv 零初始化，初始输出严格
+     等于 ep1/r8 单帧模型。
+  5. 训练计划：10 epoch，lr=1e-4，step=[8]；CBGS；4 卡训练。
 
-数据与时序：
-  * 数据集使用 NuScenesDatasetOccpancy(with_prev=True)：根据当前样本在
-    scene 内的前一个关键帧 index 取上一帧 info（含相机图像、sensor2ego、
-    ego2global 外参）；当前帧和上一帧使用同一套图像增广参数及同一份 bda。
-  * 训练仍保留 CBGSDataset（类别均衡，控制与 r1 的对比；因为每个样本通过
-    原始 index 独立取自己的上一帧，CBGS 的重采样/随机顺序不会破坏时序配对）。
-    如果要做“去掉 CBGS”的消融，把 data.train 的 dataset 直接换成
-    NuScenesDatasetOccpancy 并保留 with_prev=True 即可，无需改代码。
-  * 增广保持 ep1/r1 的 bda_aug_conf（只翻转、rot=0、scale=1）：占用体素 GT
-    只能跟随翻转；时序 warp 已显式考虑 bda，翻转与上一帧 BEV 对齐一致。
+训练命令：
+    bash tools/dist_train.sh configs/ep2/r1.py 4 --work-dir work_dirs/ep2_r1
 
-初始化与训练：
-  * 从 ep1/r1 最终 EMA 权重 warm-start（缺失的 temporal_fusion 新参数保持
-    配置中的默认初始化，其中 out_conv 为零初始化）。
-  * 先跑 5 epochs，lr=2e-4，第 5 epoch 降为 2e-5（与 r2~r7 微调配置一致）；
-    可按验证结果调整 max_epochs / lr / 是否冻结部分共享参数。
-
-训练命令（4 卡，bevdet 环境）：
-    bash tools/dist_train.sh configs/ep3/r1.py 4 --work-dir work_dirs/ep3_r1
-
-验证命令（需等权重生成）：
-    python ep1_tools/validate_ckpt.py configs/ep3/r1.py \
-        work_dirs/ep3_r1/epoch_5_ema.pth val/ep3_r1/
+验证命令：
+    python ep1_tools/validate_ckpt.py configs/ep2/r1.py \
+        work_dirs/ep2_r1/epoch_10_ema.pth val/ep2_r1/
 """
-_base_ = ['../ep1/r1.py']
+_base_ = ['../ep1/r8.py']
 
-# 以下变量用于覆盖 train_pipeline/test_pipeline（mmcv 1.7 子配置无法直接
-# 引用父配置变量，因此按 ep1/r1 复制一份）
 point_cloud_range = [-51.2, -51.2, -5.0, 51.2, 51.2, 3.0]
 class_names = [
     'car', 'truck', 'construction_vehicle', 'bus', 'trailer', 'barrier',
@@ -64,8 +53,8 @@ data_config = {
     'resize_test': 0.00,
 }
 bda_aug_conf = dict(
-    rot_lim=(-0.0, 0.0),
-    scale_lim=(1.0, 1.0),
+    rot_lim=(-22.5, 22.5),
+    scale_lim=(0.95, 1.05),
     flip_dx_ratio=0.5,
     flip_dy_ratio=0.5)
 file_client_args = dict(backend='disk')
@@ -74,26 +63,37 @@ train_pipeline = [
     dict(
         type='PrepareTemporalImageInputs',
         is_train=True,
-        data_config=data_config),
+        data_config=data_config,
+        with_prev2=True,
+        num_threads=6),
     dict(type='LoadAnnotations'),
-    dict(type='LoadOccGTFromFile', crop_size=128),
+    dict(type='LoadOccGTFromFile', crop_size=None),
     dict(
         type='BEVAug',
         bda_aug_conf=bda_aug_conf,
-        classes=class_names),
+        classes=class_names,
+        occ_rot_scale=True,
+        occ_crop_size=128,
+        occ_voxel_size=0.4),
     dict(type='ObjectRangeFilter', point_cloud_range=point_cloud_range),
     dict(type='ObjectNameFilter', classes=class_names),
     dict(type='DefaultFormatBundle3D', class_names=class_names),
     dict(
         type='Collect3D',
         keys=[
-            'img_inputs', 'prev_img_inputs', 'gt_bboxes_3d', 'gt_labels_3d',
-            'voxel_semantics', 'mask_lidar', 'mask_camera'
-        ])
+            'img_inputs', 'prev_img_inputs', 'prev2_img_inputs',
+            'gt_bboxes_3d', 'gt_labels_3d', 'voxel_semantics',
+            'mask_lidar', 'mask_camera'
+        ],
+        optional_keys=['prev_img_inputs', 'prev2_img_inputs'])
 ]
 
 test_pipeline = [
-    dict(type='PrepareTemporalImageInputs', data_config=data_config),
+    dict(
+        type='PrepareTemporalImageInputs',
+        data_config=data_config,
+        with_prev2=True,
+        num_threads=6),
     dict(type='LoadAnnotations'),
     dict(
         type='BEVAug',
@@ -118,36 +118,49 @@ test_pipeline = [
                 with_label=False),
             dict(
                 type='Collect3D',
-                keys=['points', 'img_inputs', 'prev_img_inputs'])
+                keys=['points', 'img_inputs', 'prev_img_inputs',
+                      'prev2_img_inputs'],
+                optional_keys=['prev_img_inputs', 'prev2_img_inputs'])
         ])
 ]
 
 model = dict(
     type='BEVDetDetOccTemporal',
-    temporal_fusion=dict(
-        type='BEVTemporalFusion',
-        channels=64,
+    shared_temporal_fusion=dict(
+        type='BEVSharedTemporalFusion',
+        channels=128,
         hidden_channels=64,
         use_gate=True,
-        bev_x_range=(-51.2, 51.2, 0.8),
-        bev_y_range=(-51.2, 51.2, 0.8)))
+        bev_lower=-51.2,
+        bev_upper=51.2,
+        feat_interval=0.8,
+        state_stride=2))
 
-# 保留 CBGSDataset（with_prev 传给内层 NuScenesDatasetOccpancy）。
-# data.val/test 也使用时序 pipeline 以加载上一帧图像/外参。
 data = dict(
+    workers_per_gpu=8,
     train=dict(
         dataset=dict(
             pipeline=train_pipeline,
-            with_prev=True)),
+            with_prev=True,
+            with_prev2=True)),
     val=dict(
         pipeline=test_pipeline,
-        with_prev=True),
+        with_prev=True,
+        with_prev2=True),
     test=dict(
         pipeline=test_pipeline,
-        with_prev=True))
+        with_prev=True,
+        with_prev2=True))
 
-# 从 ep1/r1 最终 EMA 权重 warm-start；temporal_fusion 新参数缺失，保持零初始化
-load_from = 'work_dirs/ep1_r1/epoch_20_ema.pth'
-optimizer = dict(lr=2e-4)
-runner = dict(type='EpochBasedRunner', max_epochs=5)
-lr_config = dict(step=[4])
+load_from = 'work_dirs/ep1/ep1_r8/epoch_10_ema.pth'
+find_unused_parameters = False
+optimizer = dict(lr=1e-4)
+runner = dict(type='EpochBasedRunner', max_epochs=10)
+lr_config = dict(step=[8])
+custom_hooks = [
+    dict(
+        type='MEGVIIEMAHook',
+        init_updates=3862,
+        priority='NORMAL',
+        max_keep_ckpts=2),
+]

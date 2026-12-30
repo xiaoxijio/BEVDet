@@ -11,7 +11,7 @@
   FlowNet 是 1x1 Conv(256->64)+ReLU+1x1 Conv(64->2)，最后一层零初始化，因此
   初始 flow=0，严格退化为仅 ego-motion 对齐；全部是标准 Conv/ReLU/Tanh/
   Gather/Mul/Add 算子，可导出编译；64x64 上额外计算很小。
-  其余（MobileNetV4、强增广、深度监督 0.05、类别加权 heatmap、dwsep head、
+  其余（MobileNetV4、强增广、类别加权 heatmap、dwsep head、
   训练前 3 epoch 关闭时序预热、20 epoch）与 ep3/r2 一致。
 
 初始化权重：ckpts/ep3_init_dwsep_flow.pth（由 tools/build_ep3_init_ckpt.py

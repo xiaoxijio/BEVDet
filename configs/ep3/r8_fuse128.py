@@ -28,6 +28,7 @@
 _base_ = ['./r7_temporal2.py']
 
 model = dict(
+    img_backbone=dict(pretrained=None),
     shared_temporal_fusion=dict(
         type='BEVSharedTemporalFusion',
         channels=128,

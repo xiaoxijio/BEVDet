@@ -10,7 +10,8 @@
     128x128 上 3x3 卷积 MACs 约降低 8 倍），同时保留空间 3x3 感受野和
     更深残差结构；全部无 BN、标准 Conv（groups 深度卷积）/ReLU/Add 算子，
     对 NPU 编译友好；
-  * 其余 backbone/neck/时序融合/数据增广/深度监督/类别权重与 ep3/r1 一致。
+  * 其余 backbone/neck/时序融合/数据增广/类别权重与 ep3/r1 一致；
+    同样不包含 depth 监督。
 
 检测头结构改变后不能从 r1 加载检测头权重，初始化文件
 `ckpts/ep3_init_dwsep.pth` 由 tools/build_ep3_init_ckpt.py 生成（其余共享
